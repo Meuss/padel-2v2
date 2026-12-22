@@ -223,6 +223,10 @@
 
 /* ── Score bug, bottom-left (measured from docs/design/v2-comp-clean-feed.png) ── */
 
+/* Where a plate standing on the score bug starts: the bug's own height (header, two rows, border), then a hair of air. */
+:root {
+  --bug-top: calc(4.6vh + max(24px, 3.8vh) + 2 * max(28px, 4.2vh) + 0.6vh + 4px);
+}
 #scorebug {
   /* Comp proportions: the header is nearly a row tall (about 31% of the bug). */
   --sb-head-h: 3.8vh;
@@ -410,32 +414,365 @@
   opacity: 1;
   transform: none;
 }
+/* What the point can decide: opaque, ruled in the colour of the team it is for, and it stays. */
+.sb-call.stake {
+  background: var(--bug-navy);
+  border-top-width: max(2px, 0.3vh);
+}
+.sb-call.stake[data-team="azul"] {
+  border-top-color: var(--azul);
+}
+.sb-call.stake[data-team="rojo"] {
+  border-top-color: var(--rojo);
+}
 
-/* ── Serve prompt: lower-third plate, bottom-centre; hidden during the rally ── */
+/* ── Shot speed: a strip standing on the score bug, wiped in for 2 s ── */
+
+#speed {
+  position: fixed;
+  left: 4.9vw;
+  bottom: var(--bug-top);
+  display: flex;
+  align-items: center;
+  width: 18.2vw;
+  min-width: 240px;
+  height: max(32px, 4.8vh);
+  padding-right: 0.7em;
+  font-family: var(--font-graphic);
+  font-size: clamp(15px, 2.4vh, 38px);
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  pointer-events: none;
+  clip-path: inset(0 100% 0 0);
+  visibility: hidden;
+  transition:
+    clip-path 180ms cubic-bezier(0.7, 0, 0.84, 0),
+    visibility 0s 180ms;
+}
+#speed.show {
+  clip-path: inset(0);
+  visibility: visible;
+  transition: clip-path 220ms var(--ease-out);
+}
+.sp-bar {
+  flex: none;
+  align-self: stretch;
+  width: 0.35vw;
+  min-width: 4px;
+  margin-right: 0.6em;
+}
+#speed[data-team="azul"] .sp-bar {
+  background: var(--azul);
+}
+#speed[data-team="rojo"] .sp-bar {
+  background: var(--rojo);
+}
+.sp-who {
+  flex: 1;
+  min-width: 0;
+  margin: 0 0.5em;
+  overflow: hidden;
+  color: rgba(244, 247, 255, 0.72);
+  font-family: var(--font-broadcast);
+  font-size: 0.74em;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-overflow: ellipsis;
+}
+.sp-kmh {
+  font-size: 1.35em;
+}
+.sp-unit {
+  margin-left: 0.35em;
+  color: rgba(244, 247, 255, 0.72);
+  font-family: var(--font-broadcast);
+  font-size: 0.66em;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+/* ── Heat and Dash: a sliver of plate under our own ring ── */
+
+#status {
+  --ps-h: clamp(10px, 1.55vh, 22px);
+  position: fixed;
+  top: 0;
+  left: 0;
+  display: none;
+  align-items: center;
+  gap: calc(var(--ps-h) * 0.9);
+  padding: calc(var(--ps-h) * 0.42) calc(var(--ps-h) * 0.6);
+  background: var(--bug-navy);
+  border-radius: 2px;
+  color: var(--bug-white);
+  pointer-events: none;
+  will-change: transform;
+}
+#status.show {
+  display: flex;
+}
+.ps-heat,
+.ps-dash {
+  display: flex;
+  align-items: center;
+  gap: calc(var(--ps-h) * 0.25);
+}
+.ps-icon {
+  width: calc(var(--ps-h) * 1.15);
+  height: calc(var(--ps-h) * 1.15);
+  margin-right: calc(var(--ps-h) * 0.1);
+  fill: rgba(244, 247, 255, 0.72);
+}
+.ps-pip {
+  width: calc(var(--ps-h) * 1.3);
+  height: calc(var(--ps-h) * 0.72);
+  background: rgba(244, 247, 255, 0.2);
+  transition: background-color 160ms var(--ease-out);
+}
+.ps-pip.on {
+  background: var(--bug-white);
+}
+/* Full: the next Drive or Smash is hot. The pips take the ball's colour. */
+#status.hot .ps-pip.on {
+  background: var(--optic);
+}
+#status.hot .ps-heat .ps-icon {
+  fill: var(--optic);
+}
+.ps-track {
+  display: block;
+  width: calc(var(--ps-h) * 4.4);
+  height: calc(var(--ps-h) * 0.72);
+  overflow: hidden;
+  background: rgba(244, 247, 255, 0.2);
+}
+.ps-bar {
+  display: block;
+  height: 100%;
+  background: rgba(244, 247, 255, 0.55);
+  transform-origin: left;
+}
+#status.dash-ready .ps-bar {
+  background: var(--bug-white);
+}
+#status.dash-ready .ps-dash .ps-icon {
+  fill: var(--bug-white);
+}
+
+/* ── Top centre: a notice, the coaching line; top left: the rally count ── */
+
+#topline {
+  position: fixed;
+  top: var(--hud-inset);
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.8vh;
+  translate: -50% 0;
+  pointer-events: none;
+}
+/* Over the score bug's column, on the quiet corner of the frame. */
+#rallycount {
+  position: fixed;
+  top: var(--hud-inset);
+  left: 4.9vw;
+  pointer-events: none;
+  display: none;
+  align-items: baseline;
+  gap: 0.45em;
+  padding: 0.28em 0.6em 0.2em;
+  font-family: var(--font-graphic);
+  font-size: clamp(16px, 2.6vh, 40px);
+  font-weight: 700;
+}
+#rallycount.show {
+  display: flex;
+  animation: top-in 220ms var(--ease-out);
+}
+.rc-label {
+  color: rgba(244, 247, 255, 0.78);
+  font-family: var(--font-broadcast);
+  font-size: 0.82em;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+/* It gains weight as the rally goes on: a rule, then size. */
+#rallycount[data-tier="2"] {
+  border-top: max(2px, 0.3vh) solid var(--optic);
+  font-size: clamp(20px, 3.4vh, 52px);
+}
+#rallycount[data-tier="3"] {
+  border-top: max(3px, 0.5vh) solid var(--optic);
+  font-size: clamp(26px, 4.6vh, 70px);
+}
+.rc-n.flash {
+  animation: rc-flash 320ms var(--ease-out);
+}
+@keyframes rc-flash {
+  from {
+    opacity: 0.35;
+  }
+}
+@keyframes top-in {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0);
+  }
+}
+#notice {
+  display: none;
+  padding: 0.5em 1em 0.42em;
+  font-size: var(--t-md);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+#notice.show {
+  display: block;
+  animation: top-in 220ms var(--ease-out);
+}
+#coach {
+  --glyph-h: clamp(20px, 3vh, 44px);
+  display: none;
+  align-items: stretch;
+  border-top: max(2px, 0.3vh) solid var(--optic);
+  font-size: var(--t-md);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+#coach.show {
+  display: flex;
+  animation: top-in 220ms var(--ease-out);
+}
+.co-body {
+  display: flex;
+  align-items: center;
+  gap: 0.7em;
+  padding: 0.5em 1em 0.45em;
+}
+.co-text {
+  padding-top: 0.08em;
+}
+/* Learnt: the rule turns to Timing green for a moment, then the line goes. */
+#coach.learnt {
+  border-top-color: #7bd13a;
+}
+#coach.learnt .co-text::after {
+  content: "";
+  display: inline-block;
+  width: 0.62em;
+  height: 0.32em;
+  margin: 0 0.1em 0.28em 0.6em;
+  border: solid #7bd13a;
+  border-width: 0 0 0.16em 0.16em;
+  rotate: -45deg;
+}
+.co-skip {
+  --glyph-h: 1.55em;
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 0.5em;
+  padding: 0 0.9em;
+  background: var(--bug-navy-2);
+  border: 0;
+  border-left: 1px solid rgba(244, 247, 255, 0.16);
+  color: rgba(244, 247, 255, 0.78);
+  font: 600 var(--t-xs) / 1 var(--font-broadcast);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.co-skip:hover {
+  color: var(--bug-white);
+}
+.co-skip:focus-visible {
+  outline: 2px solid var(--bug-white);
+  outline-offset: -2px;
+}
+/* In a replay, under a card, on the join screen: only the picture. */
+body.replaying :is(#topline, #rallycount, #speed, #status, #serveprompt),
+body.final-up :is(#topline, #rallycount, #speed, #status),
+body.join-up :is(#topline, #rallycount, #speed, #status) {
+  visibility: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #speed,
+  #speed.show {
+    clip-path: none;
+    transition: none;
+  }
+  #rallycount,
+  #topline > * {
+    animation: none !important;
+  }
+}
+
+/*
+ * ── Serve prompt: over our own head when we serve, else a plate on top of the score bug, where it
+ * never covers a player; hidden during the rally ──
+ */
 
 #serveprompt {
   position: fixed;
-  left: 50%;
-  bottom: clamp(44px, 9vh, 130px);
+  left: 4.9vw;
+  bottom: var(--bug-top);
+  --glyph-h: 1.5em;
   display: none;
+  align-items: center;
+  gap: 0.6em;
   max-width: min(60vw, 900px);
-  padding: 0.55em 1.2em 0.5em;
+  padding: 0.5em 1.1em 0.45em;
   border-top: 2px solid var(--optic);
   font-size: var(--t-md);
   font-weight: 700;
   letter-spacing: 0.06em;
   white-space: nowrap;
-  transform: translateX(-50%);
   pointer-events: none;
 }
 #serveprompt.show {
-  display: block;
+  display: flex;
 }
-/* The name carries the only gap before "to serve" (no space text node). */
+/* Our own serve: over our head (servecue.ts places it), clear of the name tag. */
+#serveprompt.own {
+  top: calc(-1 * (var(--t-xs) * 1.6 + 20px));
+  left: 0;
+  bottom: auto;
+}
+/* The toss, left to right: click while the marker crosses the green. */
+.sv-meter {
+  position: relative;
+  width: clamp(120px, 11vw, 260px);
+  height: 0.62em;
+  margin-left: 0.3em;
+  background: rgba(244, 247, 255, 0.2);
+}
+.sv-zone {
+  position: absolute;
+  inset: 0 calc(50% - var(--sv-window) / 2);
+  background: #7bd13a;
+}
+.sv-mark {
+  position: absolute;
+  top: -0.28em;
+  bottom: -0.28em;
+  left: 0;
+  width: max(3px, 0.2em);
+  translate: -50% 0;
+  background: var(--bug-white);
+  box-shadow: 0 0 0 1px var(--bug-navy);
+}
+#serveprompt.perfect {
+  border-top-color: #7bd13a;
+}
 #serveprompt .who {
-  display: inline-block;
-  vertical-align: bottom;
-  margin-right: 0.2em;
+  margin-right: -0.35em;
   max-width: 16ch;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -469,6 +806,11 @@
   /* Hidden: clipped away at the right edge, so the next wipe runs left to right. */
   clip-path: inset(0 100% 0 0);
   visibility: hidden;
+}
+/* MATCH and RESET come up as the first serve is set up: over the stands, not over the server. */
+#banner[data-at="top"] {
+  top: 4.6vh;
+  bottom: auto;
 }
 #banner.in {
   clip-path: inset(0 0 0 0);
@@ -527,13 +869,57 @@
   display: none;
 }
 
-/* While a Banner is up the bottom-left bug and the serve prompt step aside (the comp hides the bug). */
+/*
+ * The lighter Banners stand on the score bug, in its own column, so they never cover the near
+ * player or the ball in the server's hand: a title over a line of detail. "tag": a special point
+ * and its player. "caption": an ordinary point, a fault, a let. A Shot's speed keeps its place
+ * between them.
+ */
+#banner:not([data-size="big"]) {
+  left: 4.9vw;
+  bottom: var(--bug-top);
+  width: 18.2vw;
+  min-width: 240px;
+  translate: none;
+  grid-template: auto / auto;
+  text-align: left;
+  box-shadow: var(--hud-shadow);
+}
+#speed.show ~ #banner:not([data-size="big"]) {
+  bottom: calc(var(--bug-top) + max(32px, 4.8vh) + 0.6vh);
+}
+#banner:not([data-size="big"]) :is(.bn-title, .bn-sub) {
+  display: block;
+  padding: 0 max(11px, 0.9vw);
+}
+#banner:not([data-size="big"]) .bn-sub {
+  height: max(26px, 3.9vh);
+  background: var(--bug-navy-2);
+  border-top: 0;
+  font-size: min(max(15px, 2.35vh), max(15px, 1.32vw));
+  line-height: max(28px, 4.1vh);
+}
+#banner[data-size="tag"] .bn-title {
+  height: max(42px, 6.6vh);
+  font-size: min(max(30px, 4.5vh), max(30px, 2.45vw));
+  line-height: max(44px, 6.9vh);
+}
+#banner[data-size="caption"] .bn-rule {
+  height: max(2px, 0.4vh);
+}
+#banner[data-size="caption"] .bn-title {
+  height: max(30px, 4.6vh);
+  font-size: min(max(20px, 3.2vh), max(20px, 1.8vw));
+  line-height: max(32px, 4.8vh);
+}
+
+/* While a big Banner is up the bottom-left bug and the serve prompt step aside (the comp hides the bug). */
 #scorebug,
 #serveprompt {
   transition: opacity 180ms var(--ease-out);
 }
-body.banner-up #scorebug,
-body.banner-up #serveprompt {
+body.banner-up :is(#scorebug, #speed, #serveprompt, #topline, #rallycount),
+body.caption-up #serveprompt:not(.own) {
   opacity: 0;
 }
 
@@ -557,6 +943,14 @@ body.banner-up #serveprompt {
       opacity 180ms linear,
       visibility 0s 180ms;
   }
+}
+
+/* We are playing behind the bug or the legend: they thin out until we come out. */
+body.in-rally.behind-bug :is(#scorebug, #speed) {
+  opacity: 0.3;
+}
+body.in-rally.behind-legend #ctl-legend {
+  opacity: 0.12;
 }
 
 /* ── REPLAY tag: top-right while an Instant replay plays (measured from comp 3) ── */
@@ -625,6 +1019,14 @@ body.replaying #replaytag {
   letter-spacing: 0.04em;
 }
 #replaytag.skippable .rp-skip {
+  display: flex;
+}
+/* Our serve: the toss is what ends the replay (Enter still skips it). */
+#replaytag.skippable .rp-serve,
+#replaytag.skippable.serving .rp-skip:not(.rp-serve) {
+  display: none;
+}
+#replaytag.skippable.serving .rp-serve {
   display: flex;
 }
 .rp-skip kbd {
@@ -735,15 +1137,6 @@ body.replaying #labels {
 .rb-item:focus-visible {
   outline: 2px solid var(--bug-white);
   outline-offset: -2px;
-}
-/* The serve prompt moves up over the open tray (and still fades for a Banner). */
-#serveprompt {
-  transition:
-    opacity 180ms var(--ease-out),
-    bottom 160ms var(--ease-out);
-}
-body.tray-open #serveprompt {
-  bottom: calc(var(--tray-bottom) + var(--tray-h) + 1.2vh);
 }
 
 /* ── Vote panel: a lower third, bottom-right, mirroring the score bug ─────── */
@@ -884,8 +1277,8 @@ body.final-up #votepanel {
   position: relative;
   display: grid;
   justify-items: center;
-  gap: 1.2vh;
-  padding: 2.8vh 2vw 2.6vh;
+  gap: 0.8vh;
+  padding: 2.2vh 2vw 2vh;
   background: linear-gradient(180deg, #172649 0%, var(--bug-navy) 100%);
 }
 .fc-winner {
@@ -936,7 +1329,7 @@ body.final-up #votepanel {
 }
 .fc-stats th,
 .fc-stats td {
-  height: 4.6vh;
+  height: 5.2vh;
   padding: 0.1em 1vw 0;
   border-top: 1px solid rgba(244, 247, 255, 0.16);
   text-align: center;
@@ -976,12 +1369,84 @@ body.final-up #votepanel {
   font-weight: 600;
   letter-spacing: 0.08em;
 }
-.fc-shared {
+/* The smaller value steps back, so the row reads without comparing digits. */
+.fc-val.behind {
+  color: rgba(244, 247, 255, 0.6);
+}
+.fc-split {
+  display: flex;
+  gap: 2px;
+  height: max(3px, 0.4vh);
+  margin-top: 0.7vh;
+}
+.fc-split-a {
+  background: var(--azul);
+}
+.fc-split-b {
+  background: var(--rojo);
+}
+.fc-facts {
+  display: flex;
+  justify-content: center;
+  gap: 3vw;
+  padding: 1.5vh 2vw 1.3vh;
+  border-top: 1px solid rgba(244, 247, 255, 0.16);
+}
+.fc-fact {
+  color: rgba(244, 247, 255, 0.74);
+  font-size: 2.2vh;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+.fc-fact-v {
   margin-left: 0.6em;
   color: var(--bug-white);
-  font-size: 1.45em;
+  font-size: 1.25em;
   font-weight: 700;
-  vertical-align: -0.08em;
+  letter-spacing: 0.02em;
+}
+
+/* The reveal: winner, score, names, then the stats a row at a time, their bars growing from the middle out. */
+#finalcard.in :is(.fc-winner, .fc-score, .fc-names) {
+  animation: fc-wipe 360ms var(--ease-out) backwards;
+}
+#finalcard.in .fc-winner {
+  animation-delay: 200ms;
+}
+#finalcard.in .fc-score {
+  animation-delay: 380ms;
+}
+#finalcard.in .fc-names {
+  animation-delay: 560ms;
+}
+#finalcard.in :is(.fc-row, .fc-facts) {
+  animation: fc-rise 280ms var(--ease-out) backwards;
+  animation-delay: calc(720ms + var(--i, 4) * 90ms);
+}
+#finalcard.in .fc-split {
+  animation: fc-grow 520ms var(--ease-out) backwards;
+  animation-delay: calc(800ms + var(--i, 0) * 90ms);
+}
+@keyframes fc-wipe {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 -2% 0 0);
+  }
+}
+@keyframes fc-rise {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes fc-grow {
+  from {
+    clip-path: inset(0 50%);
+  }
+  to {
+    clip-path: inset(0);
+  }
 }
 
 .fc-foot {
@@ -1051,6 +1516,9 @@ body.final-up #labels {
   #finalcard {
     opacity: 0;
   }
+  #finalcard.in * {
+    animation: none !important;
+  }
   #finalcard.in {
     opacity: 1;
     transition: opacity 220ms linear;
@@ -1102,14 +1570,14 @@ body.final-up #labels {
   fill: var(--optic);
 }
 
-/* ── Controls card: centred above the lower third, first time and on "?" ──── */
+/* ── Controls card: centred above the lower third, on "?" ─────────────────── */
 
 #controls {
   --ct-rule: rgba(244, 247, 255, 0.16);
   position: fixed;
   left: 50%;
-  top: 40%;
-  width: 44vw;
+  top: 46%;
+  width: 46vw;
   min-width: 540px;
   max-width: calc(100vw - 2 * var(--hud-inset));
   translate: -50% -50%;
@@ -1176,6 +1644,12 @@ body.final-up #labels {
   gap: 1.2vw;
   margin-top: 0.6vh;
 }
+.ct-dash {
+  --glyph-h: clamp(26px, 4vh, 58px);
+  display: flex;
+  align-items: center;
+  gap: 1vw;
+}
 .ct-or {
   color: rgba(244, 247, 255, 0.6);
   font-size: clamp(14px, 2.1vh, 30px);
@@ -1185,7 +1659,7 @@ body.final-up #labels {
 .ct-mice {
   --glyph-h: clamp(36px, 6vh, 86px);
   display: flex;
-  gap: 2.8vw;
+  gap: 2.2vw;
 }
 .ct-fig,
 .ctl-fig {
@@ -1266,6 +1740,48 @@ body.final-up #labels {
   height: 0.9em;
   margin: 0 0.8em -0.1em 0.2em;
   background: rgba(244, 247, 255, 0.3);
+}
+/* The Bots' level: one switch of three keys, the chosen one filled white like a points cell. */
+.ct-level {
+  --glyph-h: clamp(22px, 3.2vh, 46px);
+  display: flex;
+  align-items: center;
+  gap: 0.8vw;
+  padding: 1.6vh 1.8vw;
+  border-top: 1px solid var(--ct-rule);
+}
+.ct-seg {
+  display: flex;
+  margin-left: auto;
+  border: 1px solid rgba(244, 247, 255, 0.38);
+  border-radius: 2px;
+}
+.ct-segbtn {
+  appearance: none;
+  padding: 0.5em 1.3em 0.42em;
+  background: none;
+  border: 0;
+  color: rgba(244, 247, 255, 0.78);
+  font: 700 clamp(14px, 2.2vh, 32px) / 1 var(--font-broadcast);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background-color 160ms var(--ease-out);
+}
+.ct-segbtn + .ct-segbtn {
+  border-left: 1px solid rgba(244, 247, 255, 0.38);
+}
+.ct-segbtn:hover {
+  background: var(--bug-navy-2);
+  color: var(--bug-white);
+}
+.ct-segbtn[aria-checked="true"] {
+  background: var(--bug-white);
+  color: var(--bug-ink);
+}
+.ct-segbtn:focus-visible {
+  outline: 2px solid var(--bug-white);
+  outline-offset: 2px;
 }
 /* The real TAKE SEAT button, in miniature. */
 .ct-chip {
@@ -1382,6 +1898,7 @@ body.in-rally #ctl-legend.spectator {
   opacity: 0.7;
 }
 body.banner-up #ctl-legend,
+body.replaying #ctl-legend,
 body.final-up #ctl-legend,
 #votepanel.show ~ #ctl-legend {
   opacity: 0;
@@ -1398,31 +1915,31 @@ body.final-up #ctl-legend,
   }
 }
 
-/* ── Join screen (docs/design/v2-comp-join.png): the live arena, left; a navy panel, right ── */
+/* ── Join screen: a TV title card over the live arena ─────────────────────── */
 
 /*
- * One shell for three views (data-view): the nickname form, the loading state and the reload
- * state. --ju is one comp pixel × 16 (the comp is 1600 wide): 1vw on a 16:9 screen, held by the
- * height on a wider one, so the panel keeps the comp's proportions at 1280×720 and 2560×1440.
+ * One shell for three views (data-view): the nickname form, the loading state and the reload state.
+ * The arena fills the frame; navy rises from the foot of it, solid behind the wordmark and the one
+ * row of controls. --ju is 1vw on a 16:9 screen, held by the height on a wider one, so the card
+ * keeps its proportions from 1280×720 to 2560×1440.
  */
 #join {
   --ju: min(1vw, 1.7778vh);
-  --join-muted: rgba(244, 247, 255, 0.68);
+  --join-muted: rgba(244, 247, 255, 0.72);
+  --join-h: max(44px, 4 * var(--ju));
   position: fixed;
   inset: 0;
   z-index: 10;
   display: none;
+  flex-direction: column;
   justify-content: flex-end;
-  align-items: center;
-  /* The comp sits the column a little below centre: the wordmark's top at 128 of 893. */
-  padding: calc(4 * var(--ju)) max(16px, 4.6 * var(--ju)) 0 0;
-  /* The arena stays sharp on the left; navy closes in from ~55%, solid behind the column. */
+  padding: 0 4.9vw 3.6vh;
   background: linear-gradient(
-    90deg,
-    rgba(15, 26, 51, 0) 46%,
-    rgba(15, 26, 51, 0.35) 55%,
-    rgba(15, 26, 51, 0.82) 62%,
-    var(--bug-navy) 69%
+    0deg,
+    var(--bug-navy) 24%,
+    rgba(15, 26, 51, 0.86) 34%,
+    rgba(15, 26, 51, 0.4) 46%,
+    rgba(15, 26, 51, 0) 60%
   );
   color: var(--bug-white);
   font-family: var(--font-broadcast);
@@ -1432,70 +1949,76 @@ body.final-up #ctl-legend,
 #join.show {
   display: flex;
 }
-/* The arena shows through on the left: keep the match graphics off it (the loading view says
-   what the connection pill would). */
-body.join-up #scorebug,
-body.join-up #conn {
+/* The arena is the picture: keep the match graphics off it (the loading view says what the
+   connection pill would). */
+body.join-up :is(#scorebug, #conn, #labels, #serveprompt, #banner) {
   visibility: hidden;
 }
 
-.join-col {
-  display: flex;
-  flex-direction: column;
-  width: max(250px, 20.6 * var(--ju));
-}
-
-/*
- * Three stacked lines filling the column, on the comp's 120 px pitch. The comp's wordmark has tall,
- * narrow caps about 95 px high in its 893 px frame: Barlow Condensed 700 caps are 0.7em, so
- * 8.7 comp units (139 px) gives them and the comp's line width, and a 0.86 line height its pitch.
- */
+/* One line across the frame. Barlow Condensed 700 sets the letters 6.4em wide: 13 units leave a word space on each side of PADEL. */
 .join-mark {
-  font-family: var(--font-broadcast);
-  font-size: max(88px, 8.7 * var(--ju));
+  display: flex;
+  justify-content: space-between;
+  font-size: calc(13 * var(--ju));
   font-weight: 700;
-  letter-spacing: 0;
-  line-height: 0.86;
-  text-align: center;
+  line-height: 0.8;
   text-transform: uppercase;
-}
-.join-mark span {
-  display: block;
+  white-space: nowrap;
 }
 
-/* ── The form ── */
+.join-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: calc(3 * var(--ju));
+  margin-top: calc(2.4 * var(--ju));
+}
+
+/* ── The form: the field and PLAY, one height, side by side ── */
 
 .join-form {
   display: flex;
-  flex-direction: column;
-  margin-top: max(18px, 1.65 * var(--ju));
+  align-items: flex-end;
+  gap: max(8px, 0.8 * var(--ju));
 }
-.join-label {
+.join-field {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  row-gap: max(5px, 0.5 * var(--ju));
+  width: max(230px, 21 * var(--ju));
+}
+.join-label,
+#nick-count {
   color: var(--join-muted);
-  font-size: max(16px, 1.6 * var(--ju));
-  font-weight: 500;
-  letter-spacing: 0.02em;
+  font-size: max(14px, 1.15 * var(--ju));
+  font-weight: 600;
+  letter-spacing: 0.06em;
   line-height: 1;
   text-transform: uppercase;
 }
+#nick-count {
+  font-variant-numeric: tabular-nums;
+}
+#nick-count.full {
+  color: var(--optic);
+}
 #nick-input {
-  margin-top: max(7px, 0.65 * var(--ju));
-  height: max(38px, 3.1 * var(--ju));
+  grid-column: 1 / -1;
+  width: 100%;
+  height: var(--join-h);
   padding: 0 0.55em;
-  background: rgba(244, 247, 255, 0.14);
+  background: #2c3650;
   border: 1px solid rgba(244, 247, 255, 0.34);
   border-radius: 4px;
   color: var(--bug-white);
   caret-color: var(--optic);
   font-family: var(--font-broadcast);
-  /* Sixteen W's still fit without scrolling. */
-  font-size: max(18px, 1.6 * var(--ju));
+  font-size: max(20px, 1.95 * var(--ju));
   font-weight: 600;
   letter-spacing: 0.02em;
   outline: none;
   transition:
     border-color 160ms var(--ease-out),
-    background-color 160ms var(--ease-out),
     box-shadow 160ms var(--ease-out);
 }
 #nick-input:hover {
@@ -1503,45 +2026,21 @@ body.join-up #conn {
 }
 /* The focus ring is an optic rule around the field. */
 #nick-input:focus {
-  background: rgba(244, 247, 255, 0.18);
   border-color: var(--optic);
   box-shadow: 0 0 0 1px var(--optic);
-}
-
-/* The kick or reload message on the left, the counter on the right. */
-.join-meta {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 1em;
-  margin-top: max(4px, 0.35 * var(--ju));
-  font-size: max(15px, 1.4 * var(--ju));
-  font-weight: 500;
-  line-height: 1.15;
-}
-#nick-msg {
-  color: #ff8a8b;
-}
-#nick-count {
-  margin-left: auto;
-  color: var(--join-muted);
-  font-variant-numeric: tabular-nums;
-}
-#nick-count.full {
-  color: var(--optic);
 }
 
 /* The one action on screen: an optic slab with navy caps (about 13:1). */
 #nick-go {
   appearance: none;
-  margin-top: max(8px, 0.65 * var(--ju));
-  height: max(56px, 4.65 * var(--ju));
+  height: var(--join-h);
+  padding: 0 calc(3.4 * var(--ju));
   background: var(--optic);
   border: none;
   border-radius: 4px;
   color: var(--bug-ink);
   font-family: var(--font-broadcast);
-  font-size: max(32px, 3.1 * var(--ju));
+  font-size: max(28px, 2.9 * var(--ju));
   font-weight: 700;
   letter-spacing: 0.03em;
   line-height: 1;
@@ -1567,26 +2066,16 @@ body.join-up #conn {
   outline-offset: 3px;
 }
 
-/* Reload state: the message takes the field's place, in white, above the RELOAD button. */
-#join[data-view="outdated"] .join-label,
-#join[data-view="outdated"] #nick-input,
-#join[data-view="outdated"] #nick-count {
+/* Reload state: RELOAD alone; the message in the foot line says why. */
+#join[data-view="outdated"] .join-field {
   display: none;
-}
-#join[data-view="outdated"] #nick-msg {
-  color: var(--bug-white);
-  font-size: max(19px, 1.75 * var(--ju));
-  font-weight: 600;
-  line-height: 1.2;
-  text-align: center;
-  width: 100%;
 }
 
 /* ── The loading state: in the form's place, under the same wordmark ── */
 
 .join-loading {
   display: none;
-  margin-top: max(18px, 1.65 * var(--ju));
+  width: calc(44 * var(--ju));
 }
 #join[data-view="loading"] .join-form {
   display: none;
@@ -1610,42 +2099,37 @@ body.join-up #conn {
   animation: join-bar 1.3s cubic-bezier(0.65, 0, 0.35, 1) infinite;
 }
 .join-loading h2 {
-  margin-top: max(14px, 1.3 * var(--ju));
-  font-size: max(24px, 2.1 * var(--ju));
+  margin-top: max(10px, 1 * var(--ju));
+  font-size: max(22px, 1.9 * var(--ju));
   font-weight: 700;
   line-height: 1;
   text-transform: uppercase;
 }
 .join-loading p {
-  margin-top: max(8px, 0.75 * var(--ju));
+  margin-top: max(5px, 0.5 * var(--ju));
   color: var(--join-muted);
-  font-size: max(16px, 1.5 * var(--ju));
+  font-size: max(14px, 1.2 * var(--ju));
   font-weight: 500;
   line-height: 1.25;
-  text-wrap: pretty;
 }
-.join-loading .join-hint {
+#loading-hint {
   color: var(--bug-white);
   font-weight: 600;
 }
 
-/* ── Controls legend and the room line ── */
+/* ── The keys, on the row's right; the messages and the room line under it ── */
 
-/* Optic glyphs over optic caps, spread across the column. */
 .join-controls {
-  --glyph-h: max(24px, 2.45 * var(--ju));
+  --glyph-h: max(22px, 2 * var(--ju));
   display: flex;
-  justify-content: space-between;
-  margin-top: max(16px, 1.45 * var(--ju));
-  padding: 0 0.2em;
+  gap: calc(1.9 * var(--ju));
   list-style: none;
-  color: var(--optic);
 }
 .join-controls li {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: max(5px, 0.45 * var(--ju));
+  gap: max(5px, 0.55 * var(--ju));
 }
 /* Glyphs sit on one baseline: the box is as tall as the WASD cluster. */
 .jc-glyph {
@@ -1654,47 +2138,54 @@ body.join-up #conn {
   height: calc(var(--glyph-h) * 32 / 22);
 }
 .jc-label {
-  font-size: max(16px, 1.5 * var(--ju));
+  color: var(--join-muted);
+  font-size: max(13px, 1.15 * var(--ju));
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.06em;
   line-height: 1;
   text-transform: uppercase;
 }
+.join-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 2em;
+  margin-top: calc(1.5 * var(--ju));
+  font-size: max(14px, 1.2 * var(--ju));
+  font-weight: 600;
+  line-height: 1.1;
+}
+#nick-msg {
+  color: #ff8a8b;
+}
+#nick-msg:empty {
+  display: none;
+}
+#join[data-view="outdated"] #nick-msg {
+  color: var(--bug-white);
+}
 .join-room {
-  margin-top: max(20px, 1.85 * var(--ju));
   color: var(--join-muted);
-  font-size: max(16px, 1.6 * var(--ju));
-  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  line-height: 1;
-  text-align: center;
 }
 
-/* ── Entrance: the wordmark wipes up line by line, then the field, then PLAY (~400 ms) ── */
+/* ── Entrance: the wordmark wipes up word by word, then the row ── */
 
 .join-mark span {
-  animation: join-wipe 260ms var(--ease-out) backwards;
+  animation: join-wipe 420ms var(--ease-out) backwards;
 }
 .join-mark span:nth-child(1) {
-  animation-delay: 40ms;
+  animation-delay: 60ms;
 }
 .join-mark span:nth-child(2) {
-  animation-delay: 80ms;
+  animation-delay: 140ms;
 }
 .join-mark span:nth-child(3) {
-  animation-delay: 120ms;
+  animation-delay: 220ms;
 }
-.join-label,
-#nick-input,
-.join-loading {
-  animation: join-rise 240ms var(--ease-out) 170ms backwards;
-}
-#nick-go {
-  animation: join-rise 240ms var(--ease-out) 230ms backwards;
-}
-.join-controls,
-.join-room {
-  animation: join-fade 300ms var(--ease-out) 280ms backwards;
+.join-row,
+.join-foot {
+  animation: join-panel 300ms var(--ease-out) 340ms backwards;
 }
 
 @keyframes join-panel {
@@ -1708,18 +2199,7 @@ body.join-up #conn {
     transform: translateY(0.18em);
   }
   to {
-    clip-path: inset(0 0 -10% 0);
-  }
-}
-@keyframes join-rise {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-}
-@keyframes join-fade {
-  from {
-    opacity: 0;
+    clip-path: inset(-10% 0);
   }
 }
 @keyframes join-bar {
@@ -1744,16 +2224,23 @@ body.join-up #conn {
   }
 }
 
-/* Narrow or portrait windows: the arena behind, the column centred on a deeper scrim. */
+/* Narrow or portrait windows: the same card, its row stacked. */
 @media (max-aspect-ratio: 5/4) {
   #join {
-    --ju: min(1.6vw, 1.3vh);
-    justify-content: center;
-    padding: 16px;
-    background: rgba(15, 26, 51, 0.9);
+    --ju: 1vw;
   }
-  .join-col {
-    width: min(100%, max(300px, 26 * var(--ju)));
+  .join-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .join-form,
+  .join-loading,
+  .join-field {
+    width: 100%;
+  }
+  .join-controls {
+    flex-wrap: wrap;
+    justify-content: space-between;
   }
 }
 

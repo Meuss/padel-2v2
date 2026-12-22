@@ -17,6 +17,7 @@
 import {
   COURT,
   MATCH,
+  NOTABLE_RALLY_SHOTS,
   SERVE,
   SERVICE_LINE_DIST,
   TOSS,
@@ -30,7 +31,9 @@ import {
   type MatchEventKind,
   type MatchMsg,
   type MatchPhase,
+  type PointTag,
   type ServiceBox,
+  type ShotKind,
   type Slot,
   type Team,
   type Timing,
@@ -51,11 +54,6 @@ const HALF_L = COURT.length / 2;
 export interface RosterPlayer {
   slot: Slot;
   team: Team;
-}
-
-export interface ServeLaunch {
-  from: Vec3;
-  to: Vec3;
 }
 
 export interface EngineAction {
@@ -101,7 +99,6 @@ export class MatchEngine {
   private serverPos = { x: 0, z: 0 };
   private receiverPos = { x: 0, z: 0 };
   private holdPos: Vec3 = { x: 0, y: SERVE.height, z: 0 };
-  private targetPoint: Vec3 = { x: 0, y: 0, z: 0 };
   private setupId = 0;
   private serveAttempt: 1 | 2 = 1;
   private replayServe = false;
@@ -117,10 +114,15 @@ export class MatchEngine {
   private matchId = 0;
   /** The team awarded the last point, until the room takes it. */
   private pointWinner: Team | null = null;
+  /** What made the last point special. */
+  private pointTag: PointTag | null = null;
   private reason: string | null = null;
   private highlight: FaultHighlight | null = null;
   private dirty = true;
 
+  /** Shots struck in the rally under way (serve included), and the latest one's kind. */
+  private rallyShots = 0;
+  private lastKind: ShotKind = "serve";
   // Rally tracking (since the last hit).
   private hitterTeam: Team | null = null;
   private hitterSide: -1 | 1 = -1;
@@ -164,11 +166,14 @@ export class MatchEngine {
     this.winner = null;
     this.gameIndex = 0;
     this.pointsInGame = 0;
+    this.gameJustEnded = false;
+    this.replayServe = false;
     this.serverSlot = this.receiverSlot = null;
     this.awaitingServe = false;
     this.tossing = false;
     this.setEvent(null, null);
     this.reason = null;
+    this.pointTag = null;
     this.highlight = null;
     this.pointWinner = null;
     this.teamSide = { A: -1, B: 1 };
@@ -201,6 +206,7 @@ export class MatchEngine {
     this.tossing = false;
     this.awaitingServe = false;
     this.reason = null;
+    this.pointTag = null;
     this.highlight = null;
     this.phase = "over";
     this.dirty = true;
@@ -244,6 +250,33 @@ export class MatchEngine {
     return { slot: partner.slot, x: laneX(partner.slot, this.serveSide), z: this.serveSide * SERVE.partnerNetM };
   }
 
+  /** Where the receiver's partner starts: the other lane, further up the court. */
+  receiverPartnerStand(): { slot: Slot; x: number; z: number } | null {
+    if (this.phase !== "serve" || !this.receiverSlot) return null;
+    const team = this.teamOf(this.receiverSlot);
+    const partner = this.players.find((p) => p.team === team && p.slot !== this.receiverSlot);
+    if (!partner) return null;
+    return { slot: partner.slot, x: laneX(partner.slot, this.targetSide), z: this.targetSide * SERVE.receiverPartnerM };
+  }
+
+  /**
+   * In the pause before a point: where its server, receiver and their partners will start it, so
+   * Bots can walk there. Empty outside the pause, and when the teams change ends for it.
+   */
+  nextStands(): { slot: Slot; x: number; z: number }[] {
+    if (this.phase !== "between") return [];
+    // Run the set-up on a copy: it only ever replaces fields, so this engine is left alone.
+    const next = Object.assign(new MatchEngine(), this);
+    next.advance(this.betweenUntil);
+    if (next.teamSide.A !== this.teamSide.A) return [];
+    return [next.serverStand(), next.receiverStand(), next.partnerStand(), next.receiverPartnerStand()].filter((s) => s !== null);
+  }
+
+  /** Seconds left in the pause between points (0 outside it). */
+  pauseLeft(now: number): number {
+    return this.phase === "between" ? Math.max(0, (this.betweenUntil - now) / 1000) : 0;
+  }
+
   get currentSetupId(): number {
     return this.setupId;
   }
@@ -258,6 +291,11 @@ export class MatchEngine {
     const w = this.pointWinner;
     this.pointWinner = null;
     return w;
+  }
+
+  /** What made the last point special, until the next serve is set up. */
+  get lastPointTag(): PointTag | null {
+    return this.pointTag;
   }
 
   /** Seconds since the toss started, or null when no toss is in the air. */
@@ -305,7 +343,7 @@ export class MatchEngine {
     slot: Slot,
     now: number,
     aimPoint: Vec2,
-  ): { launch: ServeLaunch; timing: Timing } | null {
+  ): { from: Vec3; landing: Vec2; timing: Timing } | null {
     if (this.phase !== "serve" || !this.tossing || slot !== this.serverSlot) return null;
     const t = Math.max(0, (now - this.tossStartedAt) / 1000);
     if (t > TOSS.expireS) return null; // too late: tick() calls it a missed toss
@@ -313,13 +351,14 @@ export class MatchEngine {
     const timing = serveTiming(t);
     const target = serveTarget(aimPoint, box, t);
     const from = this.tossPosition(t);
-    this.targetPoint = { x: target.x, y: 0, z: target.z };
     this.tossing = false;
     this.awaitingServe = false;
     this.phase = "rally";
     const serverTeam = this.teamOf(slot)!;
     this.hitterTeam = serverTeam;
     this.hitterSide = this.teamSide[serverTeam];
+    this.lastKind = "serve";
+    this.rallyShots = 1;
     this.crossed = false;
     this.bouncedTarget = false;
     this.bounceCount = 0;
@@ -329,7 +368,7 @@ export class MatchEngine {
     this.serveNetTouched = false;
     this.setEvent(null, null);
     this.dirty = true;
-    return { launch: { from, to: { ...this.targetPoint } }, timing };
+    return { from, landing: target, timing };
   }
 
   private tossPosition(t: number): Vec3 {
@@ -337,8 +376,9 @@ export class MatchEngine {
   }
 
   /** Register a swing connecting with the ball. Returns whether the hit is
-   *  legal (and should move the ball); an illegal hit may end the point. */
-  hit(slot: Slot, team: Team, now: number): boolean {
+   *  legal (and should move the ball); an illegal hit may end the point. `kind` is
+   *  what the swing became. */
+  hit(slot: Slot, team: Team, now: number, kind: ShotKind = "drive"): boolean {
     if (this.phase !== "rally") return false;
     if (this.isServe) {
       // The serving side cannot strike its own serve; the receiving side
@@ -354,6 +394,8 @@ export class MatchEngine {
     }
     this.hitterTeam = team;
     this.hitterSide = this.teamSide[team];
+    this.lastKind = kind;
+    this.rallyShots++;
     this.isServe = false;
     this.crossed = false;
     this.bouncedTarget = false;
@@ -407,11 +449,12 @@ export class MatchEngine {
         }
         return { hold: pos };
       }
+      // The point is over but the ball is not: it rolls on, or flies out of the Cage, until the next serve.
       case "over":
-        return { hold: { x: 0, y: 1.2, z: 0 } };
+        return { hold: null };
       case "between":
         if (now >= this.betweenUntil) this.advance(now);
-        return { hold: this.awaitingServe ? { ...this.holdPos } : { x: 0, y: 1.2, z: 0 } };
+        return { hold: this.awaitingServe ? { ...this.holdPos } : null };
       case "rally":
         return this.isServe
           ? this.serveTick(now, ball, contacts)
@@ -488,7 +531,7 @@ export class MatchEngine {
       this.reason = why;
       this.highlight = highlight;
       this.dirty = true;
-      return { hold: { x: 0, y: 1.2, z: 0 } };
+      return { hold: null };
     }
     const pointTo = other(this.teamOf(this.serverSlot!)!);
     const action = this.endPoint(now, pointTo, why, highlight);
@@ -505,9 +548,10 @@ export class MatchEngine {
     this.betweenUntil = now + 1300;
     this.setEvent("let", null);
     this.reason = null;
+    this.pointTag = null;
     this.highlight = null;
     this.dirty = true;
-    return { hold: { x: 0, y: 1.2, z: 0 } };
+    return { hold: null };
   }
 
   private rallyTick(
@@ -558,8 +602,9 @@ export class MatchEngine {
     }
 
     if (leftCage(ball)) {
+      const why = this.lastKind === "smash" ? "BY THREE — SMASHED OUT OF THE CAGE" : "OUT OFF THE BOUNCE";
       return this.bouncedTarget
-        ? this.endPoint(now, this.hitterTeam!, "OUT OFF THE BOUNCE", this.outOver(ball))
+        ? this.endPoint(now, this.hitterTeam!, why, this.outOver(ball), true)
         : this.endPoint(now, other(this.hitterTeam!), "OUT — OVER THE CAGE", this.outOver(ball));
     }
 
@@ -588,7 +633,9 @@ export class MatchEngine {
     winnerTeam: Team,
     reason: string,
     highlight: FaultHighlight,
+    leftCage = false,
   ): EngineAction {
+    this.pointTag = this.tagFor(winnerTeam, leftCage);
     this.isServe = false;
     this.reason = reason;
     this.highlight = highlight;
@@ -600,7 +647,20 @@ export class MatchEngine {
       this.betweenUntil = now + MATCH.betweenPointMs;
     }
     this.dirty = true;
-    return { hold: { x: 0, y: 1.2, z: 0 } };
+    return { hold: null };
+  }
+
+  /**
+   * What made the point special: its last Shot, if that landed in and nobody returned it, or else
+   * a long Rally. Only a Smash is ever "by three"; a softer ball that hops out is a plain winner.
+   */
+  private tagFor(winner: Team, leftCage: boolean): PointTag | null {
+    if (winner === this.hitterTeam && this.bouncedTarget) {
+      if (this.lastKind === "smash") return leftCage ? "byThree" : "smash";
+      if (this.lastKind === "serve") return "ace";
+      if (this.lastKind === "drop") return "drop";
+    }
+    return this.rallyShots >= NOTABLE_RALLY_SHOTS ? "longRally" : null;
   }
 
   private awardPoint(w: Team): void {
@@ -665,16 +725,29 @@ export class MatchEngine {
     if (this.gameJustEnded) {
       this.gameJustEnded = false;
       this.gameIndex++;
-      if ((this.gamesA + this.gamesB) % 2 === 1) {
-        const a = this.teamSide.A;
-        this.teamSide.A = this.teamSide.B;
-        this.teamSide.B = a;
-      }
+      if ((this.gamesA + this.gamesB) % 2 === 1) this.changeEnds();
       this.newGame(now);
     } else {
       this.pointsInGame++;
+      if (this.tiebreak) this.nextTiebreakPoint();
       this.setupServe(now, 1);
     }
+  }
+
+  /**
+   * In a tiebreak the first server serves one point, then everyone two in rotation (so each starts
+   * from the ad court), and the teams change ends every six points. `gameIndex` stays that of the
+   * tiebreak, which counts as one game of the serve order.
+   */
+  private nextTiebreakPoint(): void {
+    const n = this.pointsInGame;
+    const rotation = this.serveRotation();
+    if (rotation.length) this.serverSlot = rotation[(this.gameIndex + Math.floor((n + 1) / 2)) % rotation.length]!;
+    if (n % MATCH.tiebreakEndsEvery === 0) this.changeEnds();
+  }
+
+  private changeEnds(): void {
+    this.teamSide = { A: this.teamSide.B, B: this.teamSide.A };
   }
 
   private newGame(now: number): void {
@@ -716,12 +789,12 @@ export class MatchEngine {
 
     this.receiverPos = {
       x: this.targetXSign * 2.5,
-      z: this.targetSide * (SERVICE_LINE_DIST - 0.4),
+      z: this.targetSide * SERVE.receiverM,
     };
     const opponents = this.players.filter((p) => p.team !== serverTeam);
-    this.receiverSlot = opponents.length
-      ? opponents[(this.serveXSign > 0 ? 0 : 1) % opponents.length]!.slot
-      : null;
+    // Whoever plays that side of the court receives, so nobody starts out of their lane.
+    const receiver = opponents.find((p) => laneX(p.slot, this.targetSide) * this.targetXSign > 0) ?? opponents[0];
+    this.receiverSlot = receiver?.slot ?? null;
 
     this.phase = "serve";
     this.awaitingServe = true;
@@ -732,6 +805,7 @@ export class MatchEngine {
     this.bouncedTarget = false;
     this.bounceCount = 0;
     this.reason = null;
+    this.pointTag = null;
     this.highlight = null;
     this.setupId++;
     this.dirty = true;
@@ -779,6 +853,7 @@ export class MatchEngine {
       event: this.event,
       eventKind: this.eventKind,
       eventTeam: this.eventTeam,
+      pointTag: this.pointTag,
       reason: this.reason,
       highlight: this.highlight,
       winner: this.winner,

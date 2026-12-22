@@ -4,7 +4,7 @@
  * are trivially unit-testable and identical on both sides.
  */
 import type { Slot, Vec2, Vec3 } from "./messages.js";
-import { COURT, LANE_X, PLAYER } from "./constants.js";
+import { COURT, DASH, LANE_X, PLAYER } from "./constants.js";
 
 /**
  * A seat's lane, as world x (m), for a team defending the half on `side` (its z sign). Slot 1
@@ -51,23 +51,72 @@ export const PLAYER_BOUNDS: HalfBounds = {
   netGap: PLAYER.radius + 0.1,
 };
 
+/** A player's movement state: all that `stepPlayer` reads and writes, and all a client needs to predict it. */
+export interface Motion {
+  pos: Vec2;
+  /** Ground velocity (m/s, world axes). */
+  vel: Vec2;
+  /** Seconds left in the current dash; 0 when not dashing. */
+  dash: number;
+  /** Seconds until the next dash is ready; 0 = ready. */
+  dashCd: number;
+}
+
+/** A player standing still at `pos`, dash ready. */
+export function standing(pos: Vec2): Motion {
+  return { pos: { x: pos.x, z: pos.z }, vel: { x: 0, z: 0 }, dash: 0, dashCd: 0 };
+}
+
+/** One tick of a player held in place (the server before the serve): the dash still recharges. */
+export function holdPlayer(m: Motion, dt: number): Motion {
+  return { pos: { x: m.pos.x, z: m.pos.z }, vel: { x: 0, z: 0 }, dash: 0, dashCd: countDown(m.dashCd, dt) };
+}
+
+/** A timer `dt` later. The last sliver of a tick counts as over, so float residue never adds a tick. */
+const countDown = (t: number, dt: number): number => (t - dt > 1e-6 ? t - dt : 0);
+
 /**
  * Advance a player by one movement step. This is the ONLY movement integrator:
- * the server runs it once per tick and the client replays it for prediction, so
- * both must call it with identical inputs to agree. `move` is in the player's
+ * the server runs it once per input and the client replays it for prediction, so
+ * both must call it with identical states and inputs to agree. `move` is in the player's
  * frame (x = strafe right, z = toward the net); `side` is the z-sign of the half
  * they defend.
+ *
+ * The velocity closes on the wanted one at PLAYER.accel, or PLAYER.brake to stop, so a player has
+ * weight without sliding. `dash` (Shift, on this tick) starts a burst at DASH.speed along `move`:
+ * it needs a direction and a recharged dash, and holds its line until it is over.
  */
-export function stepPlayer(pos: Vec2, move: Vec2, side: -1 | 1, dt: number): Vec2 {
-  const m = normalizeMove(move.x, move.z);
-  return confineToHalf(
-    {
-      x: pos.x + m.x * side * PLAYER.speed * dt,
-      z: pos.z - m.z * side * PLAYER.speed * dt,
-    },
-    side,
-    PLAYER_BOUNDS,
-  );
+export function stepPlayer(m: Motion, move: Vec2, side: -1 | 1, dt: number, dash = false): Motion {
+  const n = normalizeMove(move.x, move.z);
+  const want = { x: n.x * side, z: -n.z * side };
+  const len = Math.hypot(want.x, want.z);
+  let vel = m.vel;
+  let left = m.dash;
+  let cd = m.dashCd;
+  if (dash && cd === 0 && len > 1e-6) {
+    left = DASH.durationS;
+    cd = DASH.cooldownS;
+    vel = { x: (want.x / len) * DASH.speed, z: (want.z / len) * DASH.speed };
+  } else if (left === 0) {
+    const tx = want.x * PLAYER.speed;
+    const tz = want.z * PLAYER.speed;
+    // The slack is wider than a snapshot's rounding, so a client starting from one takes the same branch.
+    const slowing = Math.hypot(tx, tz) < Math.hypot(vel.x, vel.z) - 1e-2;
+    const max = (slowing ? PLAYER.brake : PLAYER.accel) * dt;
+    const dx = tx - vel.x;
+    const dz = tz - vel.z;
+    const d = Math.hypot(dx, dz);
+    vel = d <= max ? { x: tx, z: tz } : { x: vel.x + (dx / d) * max, z: vel.z + (dz / d) * max };
+  }
+  const to = { x: m.pos.x + vel.x * dt, z: m.pos.z + vel.z * dt };
+  const pos = confineToHalf(to, side, PLAYER_BOUNDS);
+  return {
+    pos,
+    // Against a wall or the net there is no speed into it.
+    vel: { x: pos.x === to.x ? vel.x : 0, z: pos.z === to.z ? vel.z : 0 },
+    dash: countDown(left, dt),
+    dashCd: countDown(cd, dt),
+  };
 }
 
 /** Whether a swing at (px, racketY, pz) can reach the ball. */

@@ -50,13 +50,16 @@ export class Net {
   private closedByUs = false;
   private kicked = false;
   private name = "Player";
+  private watch = false;
 
   constructor(handlers: NetHandlers) {
     this.handlers = handlers;
   }
 
-  connect(name?: string): void {
+  /** `watch`: join as a Spectator, without claiming a Seat. */
+  connect(name?: string, watch = false): void {
     if (name !== undefined) this.name = name;
+    this.watch = watch;
     this.closedByUs = false;
     this.kicked = false;
     this.open();
@@ -70,7 +73,7 @@ export class Net {
     ws.onopen = () => {
       this.reconnectDelay = 500;
       this.handlers.onStatus?.("open");
-      this.send({ t: "join", version: PROTOCOL_VERSION, name: this.name });
+      this.send({ t: "join", version: PROTOCOL_VERSION, name: this.name, ...(this.watch && { watch: true }) });
     };
 
     ws.onmessage = (ev) => {

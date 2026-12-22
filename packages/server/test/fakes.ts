@@ -1,11 +1,11 @@
 import { decodeServer, type InputMsg, type ServerMessage } from "@padel/shared";
 import type { Client, Room } from "../src/room.js";
 
-/** A Client whose socket records everything the room sends it. */
+/** A Client whose socket records everything the room sends it. Never idle, however slowly a test runs. */
 export function fakeClient(id: string) {
   const sent: string[] = [];
   const ws = { readyState: 1, OPEN: 1, send: (d: string) => sent.push(d), close: () => {} };
-  const client: Client = { id, ws: ws as unknown as Client["ws"], name: id, lastActivity: Date.now() };
+  const client: Client = { id, ws: ws as unknown as Client["ws"], name: id, lastActivity: Infinity };
   // Decoded incrementally: long physics tests call messages() every step, and re-decoding
   // everything each time is quadratic in the number of messages.
   const decoded: ServerMessage[] = [];
@@ -47,7 +47,9 @@ export function sendInput(room: Room, id: string, partial: Partial<InputMsg> = {
     ts: 0,
     move: { x: 0, z: 0 },
     aim: { x: 0, z: 1 },
+    target: { x: 0, z: 6 * Math.sign(partial.aim?.z ?? 1) }, // the middle of the half aimed at
     shot: null,
+    dash: false,
     view: room.serverTime, // the present: no rewind
     serve: false,
     ...partial,

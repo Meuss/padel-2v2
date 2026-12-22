@@ -250,7 +250,7 @@ describe("aimed serve with a toss", () => {
         .slice(from)
         .flatMap((m) => (m.t === "snapshot" ? (m.shots ?? []) : []));
       expect(shots).toEqual([
-        { slot: "A1", kind: "serve", timing: rewind ? "perfect" : "late", pos: expect.any(Object) },
+        { slot: "A1", kind: "serve", speed: expect.any(Number), hot: false, timing: rewind ? "perfect" : "late", pos: expect.any(Object) },
       ]);
       room.stop();
     }

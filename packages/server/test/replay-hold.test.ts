@@ -8,16 +8,10 @@ import {
   isNotable,
   replayLengthMs,
   type MatchMsg,
-  type ShotKind,
-  type Team,
+  type ShotEvent,
 } from "@padel/shared";
 import { Room } from "../src/room.js";
 import { fakeClient, sendInput, stepUntil } from "./fakes.js";
-
-const POINT_ORDER = ["0", "15", "30", "40"];
-const scoreOf = (m: MatchMsg, team: Team) =>
-  (team === "A" ? m.gamesA : m.gamesB) * 1000 +
-  (m.tiebreak ? Number(team === "A" ? m.pointA : m.pointB) : POINT_ORDER.indexOf(team === "A" ? m.pointA : m.pointB));
 
 interface PointSeen {
   notable: boolean;
@@ -32,7 +26,7 @@ function watchPoints(room: Room, w: ReturnType<typeof fakeClient>, maxSteps: num
   const points: PointSeen[] = [];
   let read = 0;
   let startMs: number | null = null;
-  let shots: { team: Team; kind: ShotKind }[] = [];
+  let shots: ShotEvent[] = [];
   let atServe: MatchMsg | null = null;
   let phase = "";
   let tossing = false;
@@ -47,19 +41,17 @@ function watchPoints(room: Room, w: ReturnType<typeof fakeClient>, maxSteps: num
             startMs = m.serverTime;
             shots = [];
           }
-          shots.push({ team: s.slot[0] as Team, kind: s.kind });
+          shots.push(s);
         }
         continue;
       }
       if (m.t !== "match") continue;
       const ended = (m.phase === "between" || m.phase === "over") && phase !== m.phase;
       if (ended && atServe && m.eventTeam && m.eventKind !== "fault") {
-        const winner: Team = scoreOf(m, "A") > scoreOf(atServe, "A") ? "A" : "B";
-        let last: ShotKind | null = null;
-        for (const s of shots) if (s.team === winner) last = s.kind;
         const notable = isNotable({
           shots: shots.length,
-          lastWinnerShot: last,
+          tag: m.pointTag,
+          hot: shots.at(-1)?.hot,
           goldenPoint: !atServe.tiebreak && atServe.pointA === "40" && atServe.pointB === "40",
           matchPoint: m.phase === "over",
         });

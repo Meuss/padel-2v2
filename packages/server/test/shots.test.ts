@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  BALL,
   COURT,
   LAG,
   PLAYER,
+  SWING,
   TICK_MS,
-  shotVelocity,
+  launchShot,
   type ContactEvent,
   type ShotEvent,
   type SnapshotMsg,
@@ -56,28 +58,35 @@ const near = (a: Vec3, b: Vec3, tol: number) =>
 const dist = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
 
 describe("lag-compensated shots with Timing", () => {
-  it("a swing at the closest approach is a perfect Drive with the Drive velocity", async () => {
+  it("a swing at the closest approach is a perfect Drive, launched at the target", async () => {
     const { room, p } = await warmupRoom();
     alignToSnapshot(room, p);
     // 1 m to the side of the racket point, moving at 12 m/s past it: closest right now.
     room.debugPlaceBall({ x: A1_RACKET.x + 1, y: A1_RACKET.y, z: A1_RACKET.z }, { x: 0, y: 0, z: -12 });
     const s = swing(room, p, "p1", "drive", room.serverTime);
     expect(s.shots).toEqual([
-      { slot: "A1", kind: "drive", timing: "perfect", pos: expect.any(Object) },
+      { slot: "A1", kind: "drive", timing: "perfect", pos: expect.any(Object), speed: expect.any(Number), hot: false },
     ]);
     // One physics step (gravity, damping) has run since the hit.
-    expect(near(s.ball.vel, shotVelocity("drive", "perfect", AIM), 0.3)).toBe(true);
+    const from = { x: A1_RACKET.x + 1, y: A1_RACKET.y, z: A1_RACKET.z };
+    expect(near(s.ball.vel, launchShot("drive", from, { x: 0, z: 6 }, -1).vel, 0.3)).toBe(true);
     expect(p.last("match")!.phase).toBe("warmup"); // warm-up swings never end a point
     room.stop();
   });
 
-  it("a Lob request lifts the ball at the Lob speed", async () => {
+  it("a Lob request sends the ball up to the Lob's height", async () => {
     const { room, p } = await warmupRoom();
     alignToSnapshot(room, p);
     room.debugPlaceBall({ x: A1_RACKET.x + 1, y: A1_RACKET.y, z: A1_RACKET.z }, { x: 0, y: 0, z: -12 });
     const s = swing(room, p, "p1", "lob", room.serverTime);
     expect(s.shots?.[0]?.kind).toBe("lob");
-    expect(s.ball.vel.y).toBeCloseTo(9.5, 0);
+    let top = 0;
+    for (let i = 0; i < 90; i++) {
+      room.step();
+      top = Math.max(top, p.last("snapshot")!.ball.pos.y);
+    }
+    expect(top).toBeGreaterThan(4);
+    expect(top).toBeLessThan(5.5);
     room.stop();
   });
 
@@ -148,7 +157,12 @@ describe("lag-compensated shots with Timing", () => {
       }
       room.removeClient("p2");
       const p = clients[0]!;
-      stepUntil(room, () => p.last("snapshot") !== null, 3);
+      // Each a step towards the other, so a ball between them is in reach of both.
+      for (let i = 0; i < 12; i++) {
+        sendInput(room, "p1", { move: { x: -1, z: 0 } }); // facing +z, a player's right is −x
+        sendInput(room, "p3", { move: { x: 1, z: 0 } });
+        room.step();
+      }
       // Between the two players, in reach of both, drifting slowly.
       room.debugPlaceBall({ x: 0, y: 1.2, z: -5 }, { x: 0, y: 0, z: 0.5 });
       room.step();
@@ -204,9 +218,9 @@ describe("lag-compensated shots with Timing", () => {
   });
 
   it("a swing rewound to before a hold teleport cannot reach the old ball", async () => {
-    // A1 serves against an idle human B1; the ball is then dropped beside A1, the serve
-    // faults on A1's side, and the ball is held at the net. B1 leaves (warm-up), and A1
-    // swings with a view from when the ball was beside them.
+    // A1 serves a Fault against an idle human B1, and in the pause the ball rests to A1's left. The
+    // next set-up holds it at the racket side. B1 leaves (warm-up), and A1 swings with a view from
+    // when the ball was on the left.
     const room = await Room.create();
     const p = fakeClient("p1");
     const q = fakeClient("p2");
@@ -224,9 +238,10 @@ describe("lag-compensated shots with Timing", () => {
     const a1 = p.last("snapshot")!.players.find((s) => s.slot === "A1")!.pos;
 
     room.debugPlaceBall({ x: a1.x + 0.5, y: 0.4, z: a1.z }, { x: 0, y: -2, z: 0 });
-    room.step();
-    const seen = room.serverTime; // the ball beside A1
     expect(stepUntil(room, () => p.last("match")!.phase === "between", 15)).not.toBeNull();
+    room.debugPlaceBall({ x: a1.x - 1, y: BALL.radius, z: a1.z }, { x: 0, y: 0, z: 0 });
+    expect(stepUntil(room, () => p.last("match")!.phase === "serve", 100)).not.toBeNull();
+    const seen = room.serverTime - 2 * TICK_MS; // the ball still on A1's left
     room.removeClient("p2");
     room.step();
     expect(p.last("match")!.phase).toBe("warmup");
@@ -240,6 +255,63 @@ describe("lag-compensated shots with Timing", () => {
       .slice(from)
       .flatMap((m) => (m.t === "snapshot" ? (m.shots ?? []) : []));
     expect(shots).toEqual([]);
+    room.stop();
+  });
+
+  it("a Drop request plays a Drop, even on a high ball; anything else asked for is ignored", async () => {
+    const { room, p } = await warmupRoom();
+    room.debugPlaceBall({ x: A1_RACKET.x + 0.5, y: 2.4, z: A1_RACKET.z }, { x: 0, y: 0, z: 0 });
+    sendInput(room, "p1", { shot: "smash" as unknown as "drop" });
+    for (let i = 0; i < 3; i++) room.step();
+    expect(allShots(p)).toEqual([]);
+    sendInput(room, "p1", { shot: "drop" });
+    for (let i = 0; i < 3; i++) room.step();
+    expect(allShots(p).map((s) => s.kind)).toEqual(["drop"]);
+    room.stop();
+  });
+
+  it("a click just before the ball is in reach still meets it, as early as it was; a much earlier one does not", async () => {
+    /** Click `ms` before the ball enters A1's reach, coming straight at the racket at 10 m/s. */
+    const clickBefore = async (ms: number) => {
+      const { room, p } = await warmupRoom();
+      const gap = PLAYER.reach + 0.07 + (10 * ms) / 1000;
+      room.debugPlaceBall({ x: A1_RACKET.x + gap, y: A1_RACKET.y + 0.1, z: A1_RACKET.z }, { x: -10, y: 0.5, z: 0 });
+      sendInput(room, "p1", { shot: "drive" });
+      for (let i = 0; i < 30; i++) room.step();
+      room.stop();
+      return allShots(p);
+    };
+    const met = await clickBefore(SWING.liveMs - 50);
+    expect(met).toHaveLength(1);
+    expect(met[0]!.timing).toBe("early");
+    expect(await clickBefore(SWING.liveMs + 80)).toEqual([]);
+  });
+
+  it("Heat: three perfect Timings in a row make the next Drive hot and faster, and an off one empties it", async () => {
+    const { room, p } = await warmupRoom();
+    const heat = () => p.last("snapshot")!.players[0]!.heat;
+    /** One swing at a ball `away` seconds of flight from its closest point. */
+    const hit = (away: number, shot: "drive" | "lob" = "drive") => {
+      room.debugPlaceBall({ x: A1_RACKET.x + 1, y: A1_RACKET.y, z: A1_RACKET.z + 10 * away }, { x: 0, y: 0, z: -10 });
+      sendInput(room, "p1", { shot });
+      const wait = Math.ceil(SWING.cooldownMs / TICK_MS) + 3;
+      for (let i = 0; i < wait; i++) room.step();
+      return allShots(p).at(-1)!;
+    };
+    const plain = hit(0);
+    expect([plain.hot, heat()]).toEqual([false, 1]);
+    hit(0);
+    hit(0);
+    expect(heat()).toBe(3);
+    // A Lob does not spend it, nor overfill it.
+    expect([hit(0, "lob").hot, heat()]).toEqual([false, 3]);
+    const hot = hit(0);
+    expect([hot.hot, heat()]).toEqual([true, 0]);
+    expect(hot.speed).toBeGreaterThan(plain.speed * 1.05);
+    hit(0);
+    expect(heat()).toBe(1);
+    expect(hit(0.15).timing).toBe("early");
+    expect(heat()).toBe(0);
     room.stop();
   });
 });

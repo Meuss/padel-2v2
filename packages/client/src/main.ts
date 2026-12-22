@@ -5,12 +5,13 @@
  */
 import {
   COURT,
-  NAME_MAX_LENGTH,
+  DASH,
   sanitizeName,
+  type BotLevel,
   type ContactEvent,
   type InputMsg,
+  type RequestedShot,
   type MatchMsg,
-  type MatchPhase,
   type Role,
   type ShotEvent,
   type Slot,
@@ -22,21 +23,28 @@ import { Input } from "./input.js";
 import { InterpBuffer } from "./interp.js";
 import { EVENT_STALE_MS, EventQueue } from "./events.js";
 import { AudioEngine } from "./audio/engine.js";
-import { crowdLevel, crowdReaction, screenPan, shouldPlay } from "./audio/voices.js";
+import { Soundscape } from "./audio/soundscape.js";
+import { screenPan, shouldPlay, type Place } from "./audio/voices.js";
 import type { ConnStatus } from "./net.js";
 import { Net, resolveServerUrl } from "./net.js";
 import { PadelScene } from "./scene.js";
+import { ByThreeCue } from "./world/bythree.js";
+import type { Incoming } from "./world/landing.js";
 import { Predictor, fixedSteps } from "./predict.js";
 import { ScoreBug, bugModel } from "./hud/scorebug.js";
 import { Banner, BannerQueue, bannerForMatch } from "./hud/banner.js";
-import { servePrompt } from "./hud/copy.js";
-import { AutoServe, devFinalMatch, readDevParams, startDevFault, type DevParams } from "./dev.js";
+import { botLevelLabel, servePrompt, shortName, type PointContext } from "./hud/copy.js";
+import { AutoServe, devFinalMatch, devHud, readDevParams, startDevFault, type DevParams } from "./dev.js";
 import { FinalCard, finalModel, type FinalModel } from "./hud/finalcard.js";
 import { VotePanel, votePanelView } from "./hud/votepanel.js";
-import { blurAfterClick } from "./hud/button.js";
 import { EmoteTray, NameTags, Reactions, type Project } from "./hud/overlays.js";
-import { capName, countsLine, fetchRoomCounts, fillJoinLegend, nameCount, roomCountsReader, roomLine } from "./hud/join.js";
-import { CONTROLS_SEEN_KEY, ControlsCard, ControlsLegend, escapeCloses, persistSeenOnClose, shouldShowCard } from "./hud/controls.js";
+import { JoinScreen, fetchRoomCounts, roomCountsReader } from "./hud/join.js";
+import { ControlsCard, ControlsLegend, escapeCloses, nextLevel } from "./hud/controls.js";
+import { Coaching } from "./hud/coach.js";
+import { RallyCounter, SpeedReadout } from "./hud/readout.js";
+import { ServeCue, TossClock } from "./hud/servecue.js";
+import { SoundButton } from "./hud/sound.js";
+import { PlayerStatus } from "./hud/status.js";
 import { FINAL_DELAY_MS, ReplayController, finalDue } from "./replay/controller.js";
 import "./hud/hud.css";
 
@@ -51,21 +59,15 @@ const connLabel = document.getElementById("conn-label")!;
 const watching = document.getElementById("watching")!;
 const watchingN = document.getElementById("watching-n")!;
 const takeSeat = document.getElementById("takeseat") as HTMLButtonElement;
-const scoreBug = new ScoreBug(document.getElementById("scorebug")!);
+const bugEl = document.getElementById("scorebug")!;
+const scoreBug = new ScoreBug(bugEl);
 scoreBug.render(bugModel(null, null));
 const bannerQueue = new BannerQueue();
 const banner = new Banner(document.getElementById("banner")!, bannerQueue);
-const servePromptEl = document.getElementById("serveprompt")!;
-const joinScreen = document.getElementById("join")!;
-const joinForm = document.getElementById("join-form") as HTMLFormElement;
-const nickInput = document.getElementById("nick-input") as HTMLInputElement;
-const nickGo = document.getElementById("nick-go")!;
-const nickMsg = document.getElementById("nick-msg")!;
-const nickCount = document.getElementById("nick-count")!;
-const joinRoom = document.getElementById("join-room")!;
-const loadingTitle = document.getElementById("loading-title")!;
-const loadingHint = document.getElementById("loading-hint")!;
-const mutebtn = document.getElementById("mutebtn")!;
+const serveCue = new ServeCue(document.getElementById("serveprompt")!);
+const speedReadout = new SpeedReadout(document.getElementById("speed")!);
+const rallyCounter = new RallyCounter(document.getElementById("rallycount")!);
+const notice = document.getElementById("notice")!;
 const replayTag = document.getElementById("replaytag")!;
 const finalCard = new FinalCard(document.getElementById("finalcard")!, { accept: acceptVote, decline: declineVote });
 const votePanel = new VotePanel(document.getElementById("votepanel")!, { accept: acceptVote, decline: declineVote });
@@ -76,6 +78,7 @@ const scene = new PadelScene(app);
 const project: Project = (x, y, z) => scene.projectToScreen(x, y, z);
 const nameTags = new NameTags(document.getElementById("labels")!, project, (slot) => names.get(slot));
 const reactions = new Reactions(document.getElementById("reactions")!, BASE, project);
+const status = new PlayerStatus(document.getElementById("status")!, project);
 const tray = new EmoteTray(document.getElementById("reactbar")!, BASE, (id) => net.send({ t: "react", id }));
 // The court is shared constants (the Welcome sends the same): build it now, so the join screen
 // shows the floodlit arena rather than empty stands.
@@ -86,8 +89,18 @@ const interp = new InterpBuffer();
 const events = new EventQueue();
 const seenSlots = new Set<string>();
 const audio = new AudioEngine();
+const sound = new SoundButton(document.getElementById("mutebtn")!, audio);
 if (import.meta.env.DEV) (window as unknown as { __padelAudioStats: AudioEngine["stats"] }).__padelAudioStats = audio.stats;
-/** Shots in the current rally: the crowd grows louder as it goes on. */
+/** The match as heard: shots, contacts, feet and the crowd. */
+const soundscape = new Soundscape(audio, placeOf);
+// The crowd has already roared by the time of the replay.
+scene.onByThree = () => {
+  if (!replay.showing) soundscape.byThree();
+};
+const byThree = new ByThreeCue();
+const callByThree = (due: boolean): void => scene.callByThree(due);
+soundscape.onGasp = (intensity) => scene.gasp(intensity);
+/** Shots in the current rally, as rendered: the counter grows as it goes on. */
 let rallyShots = 0;
 
 let input: Input | null = null;
@@ -100,9 +113,16 @@ const ownPoint = { x: 0, z: 0 };
 let inputSeq = 0;
 const predictor = new Predictor();
 let stepAccum = 0;
-let carryShot: "drive" | "lob" | null = null;
+let carryShot: RequestedShot | null = null;
 let carryServe = false;
+/** After a replay cut short by our Space, the toss waits this long, so the eye finds the ball first. */
+const TOSS_AFTER_CUT_MS = 350;
+/** When that toss is due (local clock); Infinity when none is. */
+let tossAt = Infinity;
+let carryDash = false;
 let selfYaw = 0;
+/** Our Heat in the newest snapshot. */
+let selfHeat = 0;
 let outdated = false;
 /** Dev only: what the query parameters ask for (read at bootstrap, after the nickname form opens). */
 let dev: DevParams | null = null;
@@ -158,43 +178,27 @@ takeSeat.addEventListener("click", () => {
 
 // ── Controls: the card (first time, and on "?") and the compact legend ──────
 
-let controlsSeen = false;
-try {
-  controlsSeen = localStorage.getItem(CONTROLS_SEEN_KEY) === "1";
-} catch {
-  // storage blocked (private mode): the card shows on each visit
-}
 // The card's "Reset the set" starts the vote and steps aside so the vote panel shows.
-const controlsCard = new ControlsCard(document.getElementById("controls")!, closeControls, () => {
-  closeControls();
-  acceptVote();
-});
+const controlsCard = new ControlsCard(
+  document.getElementById("controls")!,
+  closeControls,
+  () => {
+    closeControls();
+    acceptVote();
+  },
+  setBotLevel,
+);
 const ctlLegend = document.getElementById("ctl-legend")!;
 const controlsLegend = new ControlsLegend(ctlLegend, toggleControls);
-/** The match phase last seen while the card is up: a serve → rally step is a serve going in. */
-let controlsPhase: MatchPhase | null = null;
-/** The first-time card waits while the Final card is up (or due), and opens when it closes. */
-let controlsPending = false;
 
 function openControls(): void {
-  controlsPhase = null;
   controlsCard.show(role);
   controlsLegend.setExpanded(true);
 }
 
-/** Close the card (button, Esc, "?", or the first serve); it no longer opens by itself. */
 function closeControls(): void {
-  if (!controlsCard.showing) return;
   controlsCard.hide();
   controlsLegend.setExpanded(false);
-  const shown = controlsCard.shownRole;
-  if (controlsSeen || !shown || !persistSeenOnClose(shown)) return;
-  controlsSeen = true;
-  try {
-    localStorage.setItem(CONTROLS_SEEN_KEY, "1");
-  } catch {
-    // storage blocked: it is seen for this page only
-  }
 }
 
 function toggleControls(): void {
@@ -202,42 +206,45 @@ function toggleControls(): void {
   else openControls();
 }
 
-/** On each Welcome: the legend for our role, and the card the first time we take a seat. */
+/** On each Welcome: the legend for our role, and a card already open redrawn for it. */
 function renderControls(): void {
   controlsLegend.render(role);
   ctlLegend.classList.add("show");
   ctlLegend.classList.toggle("spectator", role === "spectator");
-  controlsPending = false;
-  if (shouldShowCard(controlsSeen, role) || (import.meta.env.DEV && dev?.controls)) {
-    if (finalCard.showing || finalDueAt !== null) controlsPending = true;
-    else openControls();
-  } else if (controlsCard.showing) controlsCard.show(role); // redrawn for a new role
+  if (controlsCard.showing || (import.meta.env.DEV && dev?.controls)) openControls();
 }
 
-/** The Final card is opening: a first-time card already up (we joined just as the match ended) steps back until it closes. */
-function deferControls(): void {
-  if (!controlsCard.showing || controlsSeen || role !== "player") return;
-  controlsCard.hide();
-  controlsLegend.setExpanded(false);
-  controlsPending = true;
+// ── Bots' level (the controls card, or L) ────────────────────────────────────
+
+/** The Bots' level in the last roster; null before one, so the first says nothing. */
+let botLevel: BotLevel | null = null;
+/** We cleared the Bots (N): the room leaves the court to us until someone asks for them. */
+let botsAway = false;
+const NOTICE_MS = 1800;
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+function setBotLevel(level: BotLevel): void {
+  net.send({ t: "botlevel", level });
 }
 
-/** The Final card closed: the deferred first-time card opens now. */
-function openPendingControls(): void {
-  if (!controlsPending) return;
-  controlsPending = false;
-  if (shouldShowCard(controlsSeen, role) || (import.meta.env.DEV && dev?.controls)) openControls();
+/** A new level, whoever set it: said once at the top of the frame. */
+function onBotLevel(level: BotLevel | undefined): void {
+  if (!level || level === botLevel) return;
+  const first = botLevel === null;
+  botLevel = level;
+  controlsCard.setLevel(level);
+  if (first) return;
+  notice.textContent = `Bots · ${botLevelLabel(level)}`;
+  notice.classList.add("show");
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => notice.classList.remove("show"), NOTICE_MS);
 }
 
-/** On each match update: the card goes away once a serve goes in, and the legend dims for the rally. */
-function trackControlsPhase(phase: MatchPhase): void {
-  document.body.classList.toggle("in-rally", phase === "rally");
-  if (!controlsCard.showing) return;
-  if (controlsPhase === "serve" && phase === "rally" && !(import.meta.env.DEV && dev?.controls)) closeControls();
-  controlsPhase = phase;
-}
+/** First-match coaching; built once the dev parameters are read. */
+let coaching: Coaching | null = null;
 
 const SEATS: Slot[] = ["A1", "A2", "B1", "B2"];
+const PARTNER: Record<Slot, Slot> = { A1: "A2", A2: "A1", B1: "B2", B2: "B1" };
 let lastCheered: string | null = null;
 /** How long a reaction stays on the LED boards. */
 const BOARD_REACTION_MS = 4000;
@@ -264,14 +271,14 @@ function renderBoards(): void {
     gamesB: match?.gamesB ?? 0,
     pointA: match?.pointA ?? "0",
     pointB: match?.pointB ?? "0",
-    names: SEATS.map((s) => names.get(s)?.name ?? ""),
+    names: SEATS.map(displayName),
     reaction: boardReaction && performance.now() < boardReaction.until ? boardReaction.id : null,
   });
 }
 
 /**
- * Once per new match event: it ends the rally (the crowd settles), then the crowd cheers (and
- * the winners celebrate) or goes "ooh" at a Fault.
+ * Once per new match event: it ends the rally, and the winners celebrate. The crowd follows the
+ * match by itself (`soundscape.match`).
  */
 function onMatchEvent(m: MatchMsg): void {
   const key = m.eventKind ? `${m.eventKind}|${m.eventTeam ?? ""}|${m.event ?? ""}` : null;
@@ -279,60 +286,62 @@ function onMatchEvent(m: MatchMsg): void {
   lastCheered = key;
   if (!m.eventKind) return;
   setRallyShots(0);
-  const reaction = crowdReaction(m.eventKind);
-  if (reaction?.kind === "ooh") audio.ooh();
-  if (reaction?.kind !== "cheer") return;
-  scene.cheer(reaction.intensity);
-  audio.cheer(reaction.intensity);
   if (m.eventTeam) scene.celebrate(m.eventTeam);
 }
 
 function setRallyShots(n: number): void {
   rallyShots = n;
-  audio.crowd(crowdLevel(n));
+  rallyCounter.set(n);
 }
 
-/**
- * Lower-third serve prompt: instructions for the server, "<NAME> TO SERVE" for everyone else, and
- * the add-a-bot hint for a Player warming up with a seat open.
- */
+/** Our toss, timed for the meter in the serve prompt. */
+const tossClock = new TossClock();
+
+/** Lower-third serve prompt: instructions for the server, "<NAME> TO SERVE" for everyone else, or the warm-up line. */
 function renderServePrompt(): void {
-  const prompt = servePrompt(match, role, selfSlot, lastSeatOpen);
-  if (!prompt) {
-    servePromptEl.classList.remove("show");
-    return;
-  }
-  if ("text" in prompt) {
-    servePromptEl.replaceChildren(prompt.text);
-  } else {
-    // The nickname is user input: textContent only.
-    const who = document.createElement("span");
-    who.className = "who";
-    who.textContent = names.get(prompt.server)?.name ?? prompt.server;
-    servePromptEl.replaceChildren(who, "to serve");
-  }
-  servePromptEl.classList.add("show");
+  const prompt = servePrompt(match, role, selfSlot, lastSeatOpen, botsAway);
+  serveCue.render(prompt, prompt && "server" in prompt ? displayName(prompt.server) || prompt.server : "");
+  replayTag.classList.toggle("serving", ourServe());
+}
+
+/** It is our serve and the toss is not up yet. */
+function ourServe(): boolean {
+  return selfSlot !== null && match?.phase === "serve" && match.awaitingServe && !match.tossing && match.serverSlot === selfSlot;
+}
+
+/** A slot's short display name, for every graphic that names a player; "" for an empty seat. */
+function displayName(slot: Slot): string {
+  const p = names.get(slot);
+  return p ? shortName(p.name, p.isBot) : "";
+}
+
+/** What we saw of the point that just ended, for its Banner. */
+function pointContext(winner: Team | null): PointContext {
+  if (!winner) return { hitter: null, shots: 0 };
+  const p = replay.pointSummary(winner);
+  return { hitter: (p.winnerSlot && displayName(p.winnerSlot)) || null, shots: p.shots };
 }
 
 /**
  * On each match update: a new event may bring a Banner (it replaces the one on screen). The rally
- * screen stays clean, so a rally (or warm-up) clears it; the Set Banner holds until replaced.
+ * screen stays clean, so a toss or a rally (or warm-up) clears it; the Set Banner holds until replaced.
  */
 function updateBanner(m: MatchMsg, prev: MatchMsg | null): void {
-  if (m.phase === "rally" || m.phase === "warmup") bannerQueue.clear();
+  if (m.phase === "rally" || m.phase === "warmup" || m.tossing) bannerQueue.clear();
   const now = performance.now();
-  const item = bannerForMatch(m, prev);
+  const item = bannerForMatch(m, prev, pointContext(m.eventTeam));
   if (item) bannerQueue.show(item, now);
 }
 
-/** Once per frame: draw the Banner, and step the bug and serve prompt aside while it is up. */
+/** Once per frame: draw the Banner. A big one sends the other graphics aside, a small one only its neighbours. */
 function tickBanner(): void {
   const now = performance.now();
   // Dev only (?banner=<kind>): hold a Banner on screen, rallies included, for screenshots. Checked
   // every frame, so it comes back after a real Banner (such as MATCH when the bots join) ends.
   if (import.meta.env.DEV && dev?.banner && !bannerQueue.current(now)) bannerQueue.show(dev.banner, now);
   banner.update(now);
-  document.body.classList.toggle("banner-up", banner.showing);
+  document.body.classList.toggle("banner-up", banner.showing === "big");
+  document.body.classList.toggle("caption-up", banner.showing !== null && banner.showing !== "big");
 }
 
 /** The open vote (reset or rematch), from the server. */
@@ -362,7 +371,7 @@ function declineVote(): void {
 function shownVote(): VoteMsg | null {
   if (import.meta.env.DEV && (dev?.vote || dev?.finalCard) && !vote?.active) {
     const kind = dev?.vote ?? "rematch";
-    const initiator = kind === "rematch" ? "MEUSS PADEL CLUB" : nickInput.value || "Player";
+    const initiator = kind === "rematch" ? "MEUSS PADEL CLUB" : joinScreen.name || "Player";
     return { t: "vote", active: true, kind, initiator, accepted: 1, needed: 2 };
   }
   return vote;
@@ -417,7 +426,6 @@ function updateFinal(): void {
     finalCardShowing = false;
     document.body.classList.remove("final-up");
   }
-  openPendingControls();
 }
 
 /** Once per frame: show the due Final card once the director is back to live; it replaces the Set Banner. */
@@ -428,7 +436,7 @@ function tickFinal(now: number): void {
   if (!model) return;
   finalCard.show(model);
   finalCardShowing = true;
-  deferControls();
+  closeControls();
   bannerQueue.clear();
   document.body.classList.add("final-up");
   renderVote();
@@ -436,72 +444,16 @@ function tickFinal(now: number): void {
 
 // ── Join screen: the nickname form, the loading state and the reload state, over the arena ──
 
-/** The court moves left by this much of the width, clear of the panel (as in the comp). */
-const JOIN_FRAME_SHIFT = 0.2;
-
-/** What the join screen shows; it is hidden while playing. */
-type JoinView = "form" | "loading" | "outdated";
-
-function openJoin(view: JoinView): void {
-  joinScreen.dataset.view = view;
-  joinScreen.classList.add("show");
-  document.body.classList.add("join-up");
-  scene.setFrameShift(JOIN_FRAME_SHIFT);
-}
-
-function closeJoin(): void {
-  joinScreen.classList.remove("show");
-  document.body.classList.remove("join-up");
-  scene.setFrameShift(0);
-}
-
-/** True while the join screen asks for something (a nickname or a reload), not while it is loading. */
-function joinAsking(): boolean {
-  return joinScreen.classList.contains("show") && joinScreen.dataset.view !== "loading";
-}
-
-/** Whether the room line shows a live roster (which outranks a /status reading). */
-let roomFromRoster = false;
-
-/** The room line under the legend; null before any roster (the socket only opens on PLAY). */
-function renderRoom(roster: { players: readonly { isBot: boolean }[]; spectatorCount: number } | null): void {
-  roomFromRoster = roster !== null;
-  joinRoom.textContent = roomLine(roster);
-}
-
-/** Before connecting, show the room from GET /status unless a roster has come in; silent on failure. */
-function showRoomCounts(): void {
-  void nextRoomCounts().then((c) => {
-    if (c && !roomFromRoster) joinRoom.textContent = countsLine(c);
-  });
-}
-
-/** Holds the field to 16 code points (an emoji counts once), then updates the counter. */
-function onNickInput(): void {
-  const capped = capName(nickInput.value);
-  if (capped !== nickInput.value) nickInput.value = capped;
-  nickCount.textContent = nameCount(capped);
-  nickCount.classList.toggle("full", Array.from(capped).length >= NAME_MAX_LENGTH);
-}
+const joinScreen = new JoinScreen({
+  onPlay: play,
+  counts: nextRoomCounts,
+});
 
 function showLoading(status: ConnStatus): void {
-  // Only relevant once the player has chosen to connect (the form is dismissed).
-  if (joinAsking()) return;
-  // Once in, a dropped socket stays on the live view: the #conn chip says "Reconnecting…".
-  if (joined) return;
-  loadingTitle.textContent =
-    status === "reconnecting" ? "Reconnecting…" : "Waking up the server…";
-  loadingHint.textContent =
-    status === "open"
-      ? "Connected — entering the court…"
-      : status === "reconnecting"
-        ? "The server went to sleep — waking it back up…"
-        : "Connecting…";
-  openJoin("loading");
-}
-
-function hideLoading(): void {
-  if (joinScreen.dataset.view === "loading") closeJoin();
+  // Only once the player has chosen to connect; and once in, a dropped socket stays on the live
+  // view: the #conn chip says "Reconnecting…".
+  if (joinScreen.asking || joined) return;
+  joinScreen.openLoading(status);
 }
 
 // ── Instant replay ───────────────────────────────────────────────────────────
@@ -522,10 +474,8 @@ const replay = new ReplayController({
  * live (our own swing included), but the rally count and the crowd stay as they are.
  */
 function playReplayEvents(_serverTime: number, shots: readonly ShotEvent[], contacts: readonly ContactEvent[]): void {
-  for (const shot of shots) scene.triggerSwing(shot.slot, shot.kind);
   scene.onEvents(shots, contacts);
-  for (const shot of shots) audio.shot(shot.kind, shot.timing, panAt(shot.pos));
-  for (const c of contacts) audio.contact(c.surface, c.speed, panAt(c.pos));
+  soundscape.replayEvents(shots, contacts);
 }
 
 /** Live events that come due during a replay are dropped: the screen shows recorded play. */
@@ -535,24 +485,29 @@ const net = new Net({
   onStatus: (s) => {
     renderConn(s);
     if (s !== "open") document.body.classList.remove("in-rally");
-    if (s === "closed") hideLoading();
+    if (s === "closed") joinScreen.closeLoading();
     else showLoading(s);
   },
   onWelcome: (msg) => {
     predictor.reset();
     interp.reset();
+    byThree.reset();
     events.clear();
     // Forget the old match state too: the first update after a (re)connect never counts as a
     // point end, so a near-empty recording is never replayed.
     match = null;
     replay.reset(performance.now());
     scene.resetFeedback();
+    soundscape.reset();
+    tossClock.reset();
     stepAccum = 0;
-    hideLoading();
+    joinScreen.closeLoading();
     role = msg.role;
-    seatRequested = false;
+    // Joined to play on a full court: a Bot's Seat is ours at the next point, no click needed. (The
+    // first roster, which says the Seat is open, may come after this.)
+    seatRequested = msg.seatPending ?? false;
     joined = true;
-    renderTakeSeat(lastSeatOpen);
+    renderTakeSeat(seatRequested || lastSeatOpen);
     // The skip key is for seated Players only.
     replayTag.classList.toggle("skippable", role === "player");
     scene.buildCourt(msg.court);
@@ -561,14 +516,11 @@ const net = new Net({
       selfTeam = msg.team;
       scene.setPlayerCamera(msg.team);
       scene.setSelfMarker(msg.slot);
+      soundscape.setSelf(msg.slot);
       input?.dispose();
       input = new Input(scene.domElement);
     } else {
-      input?.dispose();
-      input = null;
-      selfSlot = null;
-      scene.setSpectatorCamera();
-      scene.setSelfMarker(null);
+      leaveSeat();
     }
     renderVote();
     renderControls();
@@ -581,13 +533,15 @@ const net = new Net({
     }
   },
   onRoster: (msg) => {
-    renderRoom(msg);
+    joinScreen.setRoom(msg);
+    onBotLevel(msg.botLevel);
+    if (msg.players.some((p) => p.isBot)) botsAway = false;
     renderWatching(msg.spectatorCount);
     renderTakeSeat(msg.seatOpen);
     names.clear();
     for (const p of msg.players) {
       names.set(p.slot, { name: p.name, team: p.team, isBot: p.isBot });
-      scene.setPlayerName(p.slot, p.name);
+      scene.setPlayerName(p.slot, shortName(p.name, p.isBot));
     }
     renderServePrompt();
     renderBoards();
@@ -595,23 +549,29 @@ const net = new Net({
   },
   onMatch: (msg) => {
     const prev = match;
-    scoreBug.render(bugModel(msg, match));
+    scoreBug.render(bugModel(import.meta.env.DEV && dev?.hud ? { ...msg, gamesA: 5, gamesB: 3, pointA: "40", pointB: "15" } : msg, match));
     updateBanner(msg, match);
     replay.onMatch(msg, match, performance.now());
     match = msg;
     updateFinal();
     renderVote();
     nameTags.setRally(msg.phase === "rally");
-    trackControlsPhase(msg.phase);
+    document.body.classList.toggle("in-rally", msg.phase === "rally");
+    if (!msg.tossing) tossClock.reset();
+    scene.setBallHeld(msg.awaitingServe && !msg.tossing);
     renderServePrompt();
     renderBoards();
     onMatchEvent(msg);
+    byThree.onMatch(msg, prev, interp.newestTime);
+    const cheer = soundscape.match(msg);
+    if (cheer > 0) scene.cheer(cheer, msg.eventTeam ?? undefined);
     if (import.meta.env.DEV && dev?.autoServe) autoServe?.onMatch(match);
     const hk = msg.highlight ? JSON.stringify(msg.highlight) : null;
     // Not on the first update after a (re)connect: that point ended before we were watching.
     // A dev fault (?fault=) keeps the screen to itself.
     const devFaultOn = import.meta.env.DEV && (dev?.fault ?? null) !== null;
-    if (hk && hk !== lastHighlightKey && prev && !devFaultOn) scene.showFault(msg.highlight!);
+    // A by-three left the Cage too, but nothing went wrong: no red OUT over the winner.
+    if (hk && hk !== lastHighlightKey && prev && !devFaultOn && msg.pointTag !== "byThree") scene.showFault(msg.highlight!);
     lastHighlightKey = hk;
   },
   onVote,
@@ -628,97 +588,63 @@ const net = new Net({
     interp.add(msg);
     replay.onSnapshot(msg);
     if (import.meta.env.DEV) autoServe?.onSnapshot(msg.serverTime);
+    if (match?.tossing && match.serverSlot === selfSlot) tossClock.add(msg.serverTime, msg.ball.pos.y);
     events.schedule(msg.serverTime, msg.shots ?? [], msg.contacts ?? []);
+    // The drawn ball gets there a little later: the hitters start their swing now.
+    if (msg.shots && !replay.showing) scene.announceShots(msg.shots, (msg.serverTime - interp.renderTime) / 1000, msg.ball.vel);
+    for (const p of msg.players) scene.setHeat(p.slot, p.heat ?? 0);
     if (selfSlot) {
       const me = msg.players.find((p) => p.slot === selfSlot);
-      if (me) predictor.reconcile({ x: me.pos.x, z: me.pos.z }, me.ack, selfSide(), selfLocked());
+      selfHeat = me?.heat ?? 0;
+      if (me) predictor.reconcile(me, me.ack, selfSide(), selfLocked());
     }
   },
 });
 
 // ── Nickname / connection flow ───────────────────────────────────────────────
 
+/** We hold no Seat: no input, no own marker, the Spectators' camera. */
+function leaveSeat(): void {
+  role = "spectator";
+  input?.dispose();
+  input = null;
+  selfSlot = null;
+  tossAt = Infinity;
+  scene.setSpectatorCamera();
+  scene.setSelfMarker(null);
+  soundscape.setSelf(null);
+}
+
 function showNickname(message = ""): void {
-  hideLoading();
-  // Kicked: the next PLAY is a fresh join, with the loading state.
+  // Kicked: the next PLAY is a fresh join, with the loading state, and we hold no Seat: the
+  // keyboard is the form's (a live Input would swallow its spaces).
   joined = false;
+  leaveSeat();
   renderTakeSeat(lastSeatOpen);
-  nickMsg.textContent = message;
-  // The socket is closed: the last roster is stale.
-  renderRoom(null);
-  showRoomCounts();
-  openJoin("form");
-  controlsCard.hide();
-  controlsPending = false;
-  controlsLegend.setExpanded(false);
+  closeControls();
   ctlLegend.classList.remove("show");
   document.body.classList.remove("in-rally");
   vote = null;
   renderVote();
-  nickInput.focus();
+  joinScreen.openForm(message);
 }
 
 /** A newer client is live: the join screen offers a reload instead of the form. */
 function showOutdated(): void {
   outdated = true;
-  hideLoading();
-  nickGo.textContent = "Reload";
-  nickMsg.textContent = "A new version of Meuss Padel Club is out.";
-  openJoin("outdated");
-  nickGo.focus();
+  joinScreen.openOutdated();
 }
 
-function play(): void {
+function play(name: string): void {
   if (outdated) {
     location.reload();
     return;
   }
-  const name = sanitizeName(nickInput.value, "Player");
   // Straight to the loading state: the wordmark stays put while the form makes way.
-  openJoin("loading");
-  net.connect(name);
+  joinScreen.open("loading");
+  net.connect(name, import.meta.env.DEV && dev?.watch === true);
 }
 
-fillJoinLegend(document.getElementById("join-controls")!);
-renderRoom(null);
-// A form, so Enter in the field and the PLAY button both submit.
-joinForm.addEventListener("submit", (e) => {
-  e.preventDefault();
-  play();
-});
-nickInput.addEventListener("input", onNickInput);
-
-// ── Sound: unlocked by the first gesture, M or the HUD button toggles mute ───
-
-const MUTE_KEY = "mpc-muted";
-
-function renderMute(): void {
-  // The toggle is labelled "Sound": pressed means sound is on (the icon follows, in CSS).
-  mutebtn.setAttribute("aria-pressed", String(!audio.muted));
-}
-
-function toggleMute(): void {
-  audio.setMuted(!audio.muted);
-  try {
-    localStorage.setItem(MUTE_KEY, audio.muted ? "1" : "0");
-  } catch {
-    // storage blocked (private mode): the choice lasts for this page only
-  }
-  renderMute();
-}
-
-try {
-  audio.setMuted(localStorage.getItem(MUTE_KEY) === "1");
-} catch {
-  // storage blocked: start unmuted
-}
-renderMute();
-// Browsers only allow audio after a user gesture; every gesture also resumes a suspended context.
-for (const ev of ["pointerdown", "keydown"] as const) {
-  window.addEventListener(ev, () => audio.unlock(), { capture: true });
-}
-mutebtn.addEventListener("click", toggleMute);
-blurAfterClick(mutebtn);
 showNickname();
 // Touch-only devices see a note that the game needs a keyboard and mouse (CSS shows it); it can be dismissed.
 document.querySelector("#desktop-note .dn-close")?.addEventListener("click", () => document.getElementById("desktop-note")?.remove());
@@ -727,19 +653,23 @@ document.querySelector("#desktop-note .dn-close")?.addEventListener("click", () 
 if (import.meta.env.DEV) {
   const d = (dev = readDevParams(location.search));
   if (d.quality) scene.forceQuality(d.quality);
-  // A fresh headless profile has never closed the card: keep it off other screenshots.
-  if (d.join !== null && !d.controls) controlsSeen = true;
   if (d.join !== null) {
-    nickInput.value = d.join;
-    play();
+    joinScreen.name = d.join;
+    play(sanitizeName(d.join, "Player"));
   }
   if (d.tray) tray.set(true);
+  if (d.hud) devHud({ speed: (shot) => speedReadout.shot(shot, "FRIBOURG-GO…"), rally: (n) => rallyCounter.set(n) });
   if (d.joinView === "loading") {
-    openJoin("loading");
-    showLoading("connecting");
+    joinScreen.openLoading("connecting");
   } else if (d.joinView === "outdated") showOutdated();
   const room = d.roomStatus;
-  if (room) renderRoom({ players: Array.from({ length: room.playing }, () => ({ isBot: false })), spectatorCount: room.watching });
+  if (room) joinScreen.setRoom({ players: Array.from({ length: room.playing }, () => ({ isBot: false })), spectatorCount: room.watching });
+}
+// A shot of the game (?join=) is not a first match: the lessons stay out of it unless asked for.
+{
+  const lesson = import.meta.env.DEV ? (dev?.coach ?? null) : null;
+  const quiet = import.meta.env.DEV && dev?.join != null && lesson === null;
+  if (!quiet) coaching = new Coaching(document.getElementById("coach")!, lesson === "all" ? null : lesson, lesson === "all");
 }
 
 // ── Activity pings (throttled) so the server can idle-kick ───────────────────
@@ -770,11 +700,15 @@ window.addEventListener("keydown", (e) => {
     if (closes) return;
   }
   if (e.code === "KeyB" && role === "player") net.send({ t: "addbot" });
-  else if (e.code === "KeyN" && role === "player") net.send({ t: "clearbots" });
+  else if (e.code === "KeyN" && role === "player") {
+    net.send({ t: "clearbots" });
+    botsAway = true;
+  } else if (e.code === "KeyL" && role === "player" && !joinScreen.showing) setBotLevel(nextLevel(botLevel ?? "club"));
+  else if (e.code === "KeyT" && !typing) coaching?.skip();
   else if (e.code === "KeyM" && !(e.ctrlKey || e.metaKey || e.altKey) && !(e.target instanceof HTMLInputElement)) {
-    toggleMute();
+    sound.toggle();
   }
-  else if (e.code === "KeyE" && role === "player" && !joinScreen.classList.contains("show")) {
+  else if (e.code === "KeyE" && role === "player" && !joinScreen.showing) {
     tray.set(!tray.open);
   }
   // Enter skips the replay for everyone (Space stays the serve toss). A focused button keeps its Enter.
@@ -789,15 +723,18 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
-/** Stereo pan for a world position, from where it is on screen. */
-function panAt(pos: { x: number; y: number; z: number }): number {
-  return screenPan(scene.projectToScreen(pos.x, pos.y, pos.z).x, scene.domElement.clientWidth);
+/** Where a world position is heard: panned by where it is on screen, fading with its distance from the camera. */
+function placeOf(pos: { x: number; y: number; z: number }): Place {
+  return {
+    pan: screenPan(scene.projectToScreen(pos.x, pos.y, pos.z).x, scene.domElement.clientWidth),
+    distance: scene.cameraDistance(pos.x, pos.y, pos.z),
+  };
 }
 
 /**
  * One snapshot's shots and contacts, now that the rendered ball has reached them:
- * avatar swings, hit feedback, then sound. Our own swing already played on the click,
- * unless the server made it a Smash. The queue already dropped events older than
+ * hit feedback, then sound. The hitter's swing started earlier, when the snapshot announced
+ * the shot (`scene.announceShots`), so that the racket meets the ball now. The queue already dropped events older than
  * EVENT_STALE_MS; sound is stricter, since a late sound is heard as lag.
  */
 function playEvents(
@@ -806,37 +743,35 @@ function playEvents(
   contacts: readonly ContactEvent[],
   lateMs: number,
 ): void {
-  for (const shot of shots) {
-    if (shot.slot === selfSlot && shot.kind !== "smash") continue;
-    scene.triggerSwing(shot.slot, shot.kind);
-  }
   scene.onEvents(shots, contacts);
-  if (shots.length > 0) setRallyShots(rallyShots + shots.length);
-  if (!shouldPlay(serverTime, serverTime + lateMs)) {
-    audio.skipLate(shots.length + contacts.length);
-    return;
+  for (const shot of shots) {
+    setRallyShots(shot.kind === "serve" ? 1 : rallyShots + 1);
+    speedReadout.shot(shot, displayName(shot.slot));
+    coaching?.shot(shot, selfSlot);
   }
-  for (const shot of shots) audio.shot(shot.kind, shot.timing, panAt(shot.pos));
-  for (const c of contacts) audio.contact(c.surface, c.speed, panAt(c.pos));
+  for (const c of contacts) coaching?.contact(c.surface, c.pos.z, selfSide());
+  soundscape.events(shots, contacts, shouldPlay(serverTime, serverTime + lateMs));
 }
 
 // ── Render / input loop ──────────────────────────────────────────────────────
 
 /** Send one input (the idle defaults under `extra`) and predict it locally. */
-function sendInput(move: Vec2, aim: Vec2, extra: Partial<InputMsg>): InputMsg {
+function sendInput(move: Vec2, aim: Vec2, target: Vec2, extra: Partial<InputMsg>): InputMsg {
   const msg: InputMsg = {
     t: "input",
     seq: inputSeq++,
     ts: performance.now(),
     move,
     aim,
+    target,
     shot: null,
+    dash: false,
     view: interp.renderTime,
     serve: false,
     ...extra,
   };
   net.send(msg);
-  predictor.applyInput({ seq: msg.seq, move: msg.move }, selfSide(), selfLocked());
+  predictor.applyInput({ seq: msg.seq, move: msg.move, dash: msg.dash }, selfSide(), selfLocked());
   return msg;
 }
 
@@ -849,7 +784,7 @@ const autoServe = import.meta.env.DEV
       send: (extra) => {
         // We are locked at the serve spot: no movement.
         if (ownPos === null) return;
-        const msg = sendInput({ x: 0, z: 0 }, autoServe!.aimAtBoxCentre(ownPos), extra);
+        const msg = sendInput({ x: 0, z: 0 }, autoServe!.aimAtBoxCentre(ownPos), autoServe!.boxCentre(ownPos), extra);
         if (msg.shot && selfSlot && !replay.showing) scene.triggerSwing(selfSlot);
       },
     })
@@ -877,30 +812,140 @@ function setOwnPos(x: number, z: number): { x: number; z: number } {
   return ownPoint;
 }
 
+/** Once per frame: our meters, the toss meter and the coaching, over the live play only. */
+/** Reused every frame by `tickReading`. */
+const reading: Incoming = { pos: { x: 0, y: 0, z: 0 }, vel: { x: 0, y: 0, z: 0 }, at: 0, now: 0, side: -1, me: ownPoint, partner: null };
+const aiming = { target: { x: 0, z: 0 } as Vec2, side: -1 as -1 | 1, serving: false };
+
+/** Once per frame, for a Player on court: the ball coming our way and our aim, for the marks on the turf. */
+function tickReading(): void {
+  const reached = interp.reached();
+  const serving = selfLocked();
+  const play = role === "player" && selfSlot !== null && ownPos !== null && reached !== null && !replay.showing && !finalCard.showing;
+  if (!play || (match?.phase !== "rally" && !serving)) {
+    scene.readBall(null);
+    scene.setAim(null);
+    return;
+  }
+  reading.pos = reached.ball.pos;
+  reading.vel = reached.ball.vel;
+  reading.at = reached.serverTime / 1000;
+  reading.now = Math.max(reached.serverTime, interp.renderTime) / 1000;
+  reading.side = selfSide();
+  reading.partner = framePos.get(PARTNER[selfSlot!]) ?? null;
+  scene.readBall(serving ? null : reading);
+  aiming.target = lastTarget;
+  aiming.side = reading.side;
+  aiming.serving = serving;
+  scene.setAim(aiming);
+  scene.setDash(1 - (predictor.motion?.dashCd ?? 0) / DASH.cooldownS);
+}
+
+function tickPlayerHud(dt: number, ball: { x: number; z: number } | null, players: readonly { slot: Slot; pos: Vec2 }[]): void {
+  const live = role === "player" && ball !== null && ownPos !== null && !finalCard.showing;
+  if (!live || !selfSlot || !ownPos || !ball) {
+    status.hide();
+    serveCue.place(null);
+    coaching?.update(null, dt);
+    return;
+  }
+  if (banner.showing) status.hide();
+  else status.update(ownPos.x, ownPos.z, selfSide(), import.meta.env.DEV && dev?.hud ? 3 : selfHeat, import.meta.env.DEV && dev?.hud ? 0.9 : predictor.motion?.dashCd);
+  const [feet, head] = [project(ownPos.x, 0, ownPos.z), project(ownPos.x, scene.playerHeadTopY(selfSlot) ?? 1.8, ownPos.z)];
+  serveCue.place(selfLocked() && match?.awaitingServe && !controlsCard.showing ? head : null);
+  // The bug and the legend thin out over our own player.
+  const thinned = document.body.classList;
+  thinned.toggle("behind-bug", covers(bugEl, feet, head, thinned.contains("behind-bug")));
+  thinned.toggle("behind-legend", covers(ctlLegend, feet, head, thinned.contains("behind-legend")));
+  if (match?.tossing) serveCue.tick(interp.renderTime, tossClock.apexMs);
+  const phase = match?.phase;
+  coaching?.update(
+    {
+      open: (phase === "warmup" || phase === "rally") && !banner.showing && !controlsCard.showing,
+      rally: phase === "rally",
+      slot: selfSlot,
+      side: selfSide(),
+      own: ownPos,
+      pointer: lastPointer,
+      ball,
+      players,
+      dashing: (predictor.motion?.dash ?? 0) > 0,
+      heat: selfHeat,
+    },
+    dt,
+  );
+}
+// Dev only: what a scripted player needs to read (scripts drive the page with real keys and clicks).
+if (import.meta.env.DEV) {
+  (window as unknown as { __padel: () => unknown }).__padel = () => {
+    const seen = interp.reached();
+    return { match, slot: selfSlot, side: selfSide(), own: ownPos && { ...ownPos }, ball: seen?.ball, at: seen?.serverTime, now: interp.renderTime, players: seen?.players, heat: selfHeat, replaying: replay.showing };
+  };
+}
+
+/** Whether a corner graphic hides a player seen between `feet` and `head` (px), the ring and racket included. */
+function covers(el: HTMLElement, feet: { x: number; y: number }, head: { x: number; y: number }, already: boolean): boolean {
+  // Once thinned out it stays so a little longer, or a player on its edge would make it flicker.
+  const half = (feet.y - head.y) * (already ? 0.75 : 0.5);
+  const [w, h] = [window.innerWidth, window.innerHeight];
+  // The layout only changes with the window, and when the rows replace the warm-up: not read per frame.
+  let at = corners.get(el);
+  const warmup = match?.phase === "warmup";
+  if (!at || at.w !== w || at.h !== h || at.warmup !== warmup) corners.set(el, (at = { w, h, warmup, box: el.getBoundingClientRect() }));
+  const { box } = at;
+  return feet.x + half > box.left && feet.x - half < box.right && feet.y > box.top && head.y < box.bottom;
+}
+const corners = new Map<HTMLElement, { w: number; h: number; warmup: boolean; box: DOMRect }>();
+/** Where the pointer was at the last poll. */
+let lastPointer = { x: 0, y: 0 };
+/** The ground point we are aiming at (last frame). */
+let lastTarget: Vec2 = { x: 0, z: 0 };
+
 scene.start((dt) => {
   // Input and fixed-step sends run first so this frame's applyInput is already
   // reflected in the predicted position sampled below. Aim uses last frame's ownPos.
   if (input) {
     const i = input.poll();
+    lastPointer = i.pointer;
     // A click between ticks must still reach the next tick.
     carryShot = i.shot ?? carryShot;
-    carryServe ||= i.serve;
+    const nowMs = performance.now();
+    if (i.serve && replay.showing && ourServe()) {
+      // Serving out of a replay: first the cut back to our own view, then the toss, so that it is seen whole.
+      replay.skip(nowMs);
+      tossAt = nowMs + TOSS_AFTER_CUT_MS;
+    } else carryServe ||= i.serve;
+    if (nowMs >= tossAt) {
+      carryServe = true;
+      tossAt = Infinity;
+    }
+    carryDash ||= i.dash;
     const aim =
       import.meta.env.DEV && dev?.autoServe && selfLocked() && ownPos !== null
         ? autoServe!.aimAtBoxCentre(ownPos)
         : ownPos !== null
         ? scene.aimFromPointer(i.pointer.x, i.pointer.y, ownPos.x, ownPos.z)
         : { x: 0, z: selfTeam === "A" ? 1 : -1 };
+    const target =
+      import.meta.env.DEV && dev?.autoServe && selfLocked() && ownPos !== null
+        ? autoServe!.boxCentre(ownPos)
+        : scene.groundFromPointer(i.pointer.x, i.pointer.y);
+    lastTarget = target;
     if (aim.x !== 0 || aim.z !== 0) selfYaw = Math.atan2(aim.x, aim.z);
     const { steps, accumulator } = fixedSteps(stepAccum, dt);
     stepAccum = accumulator;
     for (let k = 0; k < steps; k++) {
-      sendInput(i.move, aim, { shot: carryShot, serve: carryServe });
+      sendInput(i.move, aim, target, { shot: carryShot, serve: carryServe, dash: carryDash });
       carryShot = null;
       carryServe = false;
+      carryDash = false;
     }
     // During a replay our avatar shows recorded play: no live swing on it.
-    if (i.shot && selfSlot && !replay.showing) scene.triggerSwing(selfSlot);
+    if (i.shot && selfSlot && !replay.showing) {
+      scene.askShot(i.shot);
+      scene.triggerSwing(selfSlot);
+      if (ownPos) soundscape.swing(ownPos);
+    }
   }
 
   interp.update(dt * 1000);
@@ -913,7 +958,8 @@ scene.start((dt) => {
     // Recorded play through the Broadcast cam; our predicted position keeps tracking live input.
     const predicted = predictor.renderPosition(dt);
     if (predicted) ownPos = setOwnPos(predicted.x, predicted.z);
-    const pose = replay.pose(now, playReplayEvents);
+    const pose = replay.pose(now, playReplayEvents, (shots, inMs, vel) => scene.announceShots(shots, inMs / 1000, vel));
+    scene.setPlayRate(replay.rate);
     if (pose) {
       scene.setBall(pose.ball.x, pose.ball.y, pose.ball.z);
       scene.setBallTarget(pose.ball.x, pose.ball.z);
@@ -936,6 +982,7 @@ scene.start((dt) => {
       const z = mine ? predicted.z : p.pos.z;
       framePos.set(p.slot, slotPoint(p.slot, x, z));
       scene.setPlayer(p.slot, x, p.pos.y, z, mine ? selfYaw : p.yaw);
+      soundscape.move(p.slot, x, z, dt);
       nameTags.update(p.slot, x, z, scene.playerHeadTopY(p.slot) ?? undefined);
       if (p.slot === selfSlot) {
         ownPos = setOwnPos(x, z);
@@ -946,11 +993,18 @@ scene.start((dt) => {
       if (!present.has(slot)) {
         scene.removePlayer(slot as Slot);
         nameTags.remove(slot as Slot);
+        soundscape.forget(slot as Slot);
         seenSlots.delete(slot);
       }
     }
   }
+  // After the ball is drawn: a by-three is always seen, live and in its replay.
+  if (replay.showing) byThree.replay(replay.clipMs, replay.clipEndMs, callByThree);
+  else byThree.live(interp.renderTime, callByThree);
+  soundscape.update();
   reactions.update(framePos);
   tickFinal(now);
   tickBanner();
+  tickReading();
+  tickPlayerHud(dt, !replay.showing && s ? s.ball : null, s?.players ?? []);
 });

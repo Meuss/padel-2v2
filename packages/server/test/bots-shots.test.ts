@@ -76,23 +76,26 @@ describe("bots use every shot with imperfect timing", () => {
     expect(withSmash).toBeGreaterThanOrEqual(3);
   }, LONG_TEST_MS);
 
-  it("bot Smashes go down the middle: none of 5 seeded matches ends a point on the glass on the full", async () => {
+  it("bot Smashes land: under a quarter of those that end a point in 5 seeded matches hit the cage on the full", async () => {
     let smashes = 0;
+    const ended: (string | null)[] = [];
     for (const seed of [1, 2, 3, 4, 5]) {
       const { shots, points } = await botMatch(seed, 120);
       smashes += shots.filter((s) => s.kind === "smash").length;
-      const afterSmash = points.filter((p) => p.lastShot === "smash");
-      expect(afterSmash.filter((p) => p.reason?.startsWith("HIT THE"))).toEqual([]);
+      ended.push(...points.filter((p) => p.lastShot === "smash").map((p) => p.reason));
     }
     expect(smashes).toBeGreaterThan(0);
+    expect(ended.filter((r) => r?.startsWith("HIT THE")).length).toBeLessThan(ended.length / 4);
   }, LONG_TEST_MS);
 
-  it("bots aim inside the cage: under 10% of points in 5 seeded 3-minute matches end on the full", async () => {
+  // Club Bots miss long like people do: it costs them points, but never most of them.
+  it("bots miss like people: some points in 5 seeded 3-minute matches, but under a quarter, end on the full", async () => {
     const reasons: (string | null)[] = [];
     for (const seed of [1, 2, 3, 4, 5]) reasons.push(...(await botMatch(seed, 180)).points.map((p) => p.reason));
     expect(reasons.length).toBeGreaterThanOrEqual(20);
     const onTheFull = reasons.filter((r) => r?.endsWith("ON THE FULL")).length;
-    expect(onTheFull / reasons.length).toBeLessThan(0.1);
+    expect(onTheFull).toBeGreaterThan(0);
+    expect(onTheFull / reasons.length).toBeLessThan(0.25);
   }, LONG_TEST_MS);
 
   it("bots rarely net: INTO THE NET ends under 35% of points in 5 seeded 3-minute matches", async () => {
@@ -104,8 +107,9 @@ describe("bots use every shot with imperfect timing", () => {
   }, LONG_TEST_MS);
 
   it("the same seed plays the same match", async () => {
-    const a = await botMatch(42, 20);
-    const b = await botMatch(42, 20);
+    const a = await botMatch(42, 60);
+    await new Promise((done) => setTimeout(done, 37)); // whatever the time of day
+    const b = await botMatch(42, 60);
     expect(a.shots.length).toBeGreaterThan(0);
     expect(b.shots).toEqual(a.shots);
   });

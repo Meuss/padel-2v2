@@ -16,6 +16,12 @@ export interface ReplayPose {
 
 export type ReplayEventHandler = (serverTime: number, shots: readonly ShotEvent[], contacts: readonly ContactEvent[]) => void;
 
+/** Receives a recorded frame's shots `inMs` of clip time before the clip reaches them, and how the ball leaves (m/s). */
+export type AheadHandler = (shots: readonly ShotEvent[], inMs: number, vel: Vec3 | null) => void;
+
+/** How long before a recorded shot `lookAhead` reports it: live play knows about as early. */
+const AHEAD_MS = 150;
+
 const MAX_PLAYERS = 4;
 
 export class ReplayPlayer {
@@ -26,12 +32,26 @@ export class ReplayPlayer {
   };
   /** Events at or before this server time were already handed over. */
   private doneMs = -Infinity;
+  /** Shots at or before this server time were already reported by `lookAhead`. */
+  private aheadMs = -Infinity;
 
   constructor(private readonly recorder: ReplayRecorder) {}
 
   /** Start a clip at `fromMs`: events from there on play. */
   start(fromMs: number): void {
     this.doneMs = fromMs - 1e-6;
+    this.aheadMs = this.doneMs;
+  }
+
+  /** Report the shots the clip, now at `clipMs`, is about to reach, each once. */
+  lookAhead(clipMs: number, onAhead: AheadHandler): void {
+    const frames = this.recorder.frames;
+    for (let i = firstAfter(frames, this.aheadMs); i < frames.length; i++) {
+      const f = frames[i]!;
+      if (f.serverTime > clipMs + AHEAD_MS) break;
+      this.aheadMs = f.serverTime;
+      if (f.shots.length > 0) onAhead(f.shots, f.serverTime - clipMs, leaving(f, frames[i + 1]));
+    }
   }
 
   /**
@@ -68,6 +88,13 @@ export class ReplayPlayer {
     this.pose.count = n;
     return true;
   }
+}
+
+/** The ball's velocity between two recorded frames, or null without a second one. */
+function leaving(a: RecordedFrame, b: RecordedFrame | undefined): Vec3 | null {
+  if (!b) return null;
+  const s = (b.serverTime - a.serverTime) / 1000;
+  return { x: (b.ball.x - a.ball.x) / s, y: (b.ball.y - a.ball.y) / s, z: (b.ball.z - a.ball.z) / s };
 }
 
 /** Index of the first frame later than `ms` (frames.length if none). */

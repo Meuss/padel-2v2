@@ -1,7 +1,8 @@
 /**
  * The Final card: a centred broadcast card once the match is over. A white "SET & MATCH" strip,
- * the winner in their team colour, the set score, the winners' names, three stats rows (Azul vs
- * Rojo), and the Rematch vote in its footer.
+ * the winner in their team colour, the set score, the winners' names, the teams' stats side by side
+ * with a bar for who had more of each, two facts about the whole match, and the Rematch vote in its
+ * footer. It is revealed the way a TV card is: the plate, the winner, the score, then row by row.
  * finalModel is pure (unit tested); FinalCard only draws a model and the vote.
  */
 import type { MatchMsg, MatchStats, Slot, Team } from "@padel/shared";
@@ -12,8 +13,8 @@ export interface FinalRow {
   label: string;
   a: string;
   b: string;
-  /** One number for the whole match (shown once, across both columns); `a` and `b` both hold it. */
-  shared?: true;
+  /** Azul's part of the two values together, 0 to 1 (0.5 when neither has any): the row's bar. */
+  share: number;
 }
 
 export interface FinalModel {
@@ -23,6 +24,8 @@ export interface FinalModel {
   /** The winning team's seated players, truncated for the card. */
   names: string[];
   rows: FinalRow[];
+  /** Numbers for the whole match, shown once, across both columns. */
+  facts: { label: string; value: string }[];
 }
 
 /** Longest name on the card, in characters (graphemes), the ellipsis included. */
@@ -41,6 +44,20 @@ export function truncateName(name: string): string {
 
 function percent(part: number, whole: number): string {
   return whole > 0 ? `${Math.round((part / whole) * 100)}%` : NO_VALUE;
+}
+
+function ratio(t: { perfect: number; shots: number }): number {
+  return t.shots > 0 ? t.perfect / t.shots : 0;
+}
+
+/** "10:42" from seconds. Pure. */
+export function matchClock(seconds: number): string {
+  const s = Math.max(0, Math.round(seconds));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function statRow(label: string, a: number, b: number, show: (n: number) => string = String): FinalRow {
+  return { label, a: show(a), b: show(b), share: a + b > 0 ? a / (a + b) : 0.5 };
 }
 
 /** The winner: the match's own, else more games, else more points won. */
@@ -65,15 +82,21 @@ export function finalModel(m: MatchMsg, names: Map<Slot, { name: string; team: T
     // The same short name as the name tags (a Bot's surname), cut to the card's own length.
     if (p && p.team === winner) winners.push(truncateName(shortName(p.name, p.isBot ?? false)));
   }
-  const rally = String(stats.longestRally);
+  const { A, B } = stats;
+  const speed = (n: number) => (n > 0 ? String(n) : NO_VALUE);
   return {
     winner,
     setScore: [won, lost],
     names: winners,
     rows: [
-      { label: "PERFECT SHOTS", a: percent(stats.A.perfect, stats.A.shots), b: percent(stats.B.perfect, stats.B.shots) },
-      { label: "SMASHES", a: String(stats.A.smashes), b: String(stats.B.smashes) },
-      { label: "LONGEST RALLY", a: rally, b: rally, shared: true },
+      statRow("POINTS WON", A.points, B.points),
+      { ...statRow("PERFECT TIMING", ratio(A), ratio(B)), a: percent(A.perfect, A.shots), b: percent(B.perfect, B.shots) },
+      statRow("SMASHES", A.smashes, B.smashes),
+      statRow("FASTEST SHOT KM/H", A.fastestKmh ?? 0, B.fastestKmh ?? 0, speed),
+    ],
+    facts: [
+      { label: "LONGEST RALLY", value: `${stats.longestRally} SHOTS` },
+      { label: "MATCH TIME", value: matchClock(stats.durationS) },
     ],
   };
 }
@@ -106,6 +129,7 @@ export class FinalCard {
   private readonly scoreLost = el("span", "fc-games");
   private readonly namesEl = el("div", "fc-names");
   private readonly statsBody = el("tbody", "");
+  private readonly factsEl = el("div", "fc-facts");
   private readonly countEl = el("div", "fc-count");
   private readonly countN = el("span", "fc-count-n");
   private readonly accept: HTMLButtonElement;
@@ -150,7 +174,7 @@ export class FinalCard {
     const foot = el("div", "fc-foot");
     foot.append(el("div", "fc-q", "REMATCH?"), this.countEl, this.actions, this.wait);
 
-    root.replaceChildren(head, top, table, foot);
+    root.replaceChildren(head, top, table, this.factsEl, foot);
   }
 
   get showing(): boolean {
@@ -172,6 +196,13 @@ export class FinalCard {
     this.namesEl.replaceChildren(...names);
     this.namesEl.hidden = m.names.length === 0;
     this.statsBody.replaceChildren(...m.rows.map(row));
+    this.factsEl.replaceChildren(
+      ...m.facts.map((f) => {
+        const fact = el("div", "fc-fact", f.label);
+        fact.append(el("span", "fc-fact-v", f.value));
+        return fact;
+      }),
+    );
     if (this.shown) return;
     this.shown = true;
     this.root.classList.remove("out");
@@ -197,17 +228,21 @@ export class FinalCard {
   }
 }
 
-function row(r: FinalRow): HTMLTableRowElement {
-  const tr = el("tr", r.shared ? "shared" : "");
+function row(r: FinalRow, i: number): HTMLTableRowElement {
+  const tr = el("tr", "fc-row");
+  tr.style.setProperty("--i", String(i));
   const label = el("th", "fc-label", r.label);
   label.scope = "row";
-  if (r.shared) {
-    // One number for the match: the label, then the value, centred across the row.
-    label.colSpan = 3;
-    label.append(el("span", "fc-shared", r.a));
-    tr.append(label);
-  } else {
-    tr.append(el("td", "fc-val", r.a), label, el("td", "fc-val", r.b));
-  }
+  // The bar under the label: Azul's part from the left, Rojo's from the right.
+  const bar = el("span", "fc-split");
+  bar.setAttribute("aria-hidden", "true");
+  const azul = el("span", "fc-split-a");
+  azul.style.flexGrow = String(r.share);
+  const rojo = el("span", "fc-split-b");
+  rojo.style.flexGrow = String(1 - r.share);
+  bar.append(azul, rojo);
+  label.append(bar);
+  const value = (text: string, leads: boolean) => el("td", leads ? "fc-val" : "fc-val behind", text);
+  tr.append(value(r.a, r.share >= 0.5), label, value(r.b, r.share <= 0.5));
   return tr;
 }

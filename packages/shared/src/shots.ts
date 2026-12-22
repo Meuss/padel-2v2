@@ -1,9 +1,14 @@
-import { BALL, COURT, GRAVITY, SHOT, TOSS } from "./constants.js";
+import { BALL, COURT, GRAVITY, HEAT, SHOT, TICK_DT, TOSS } from "./constants.js";
+import { netHeightAt } from "./court.js";
 import type { Vec2, Vec3 } from "./messages.js";
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
 
-export type ShotKind = "drive" | "lob" | "smash" | "serve";
+export type ShotKind = "drive" | "lob" | "drop" | "smash" | "serve";
+/** What a player can ask for; a Smash happens by itself on a high ball. */
+export type RequestedShot = "drive" | "lob" | "drop";
+/** Every Shot but the serve: what a swing in a Rally can become. */
+export type RallyShot = Exclude<ShotKind, "serve">;
 export type Timing = "early" | "perfect" | "late";
 
 export interface ServiceBox {
@@ -41,126 +46,168 @@ export function judgeTiming(tClosest: number): Timing {
 
 /**
  * Which shot a swing becomes: a Smash if the ball is above SHOT.smashHeight (strictly) and
- * struck within SHOT.smashMaxDistM of the net, else the requested kind.
+ * struck within SHOT.smashMaxDistM of the net, else the requested kind. A Drop stays a Drop at
+ * any height: asking for touch on a high ball is a choice.
  */
 export function resolveKind(
-  requested: "drive" | "lob",
+  requested: RequestedShot,
   ballHeight: number,
   distToNet: number,
-): "drive" | "lob" | "smash" {
-  return ballHeight > SHOT.smashHeight && distToNet <= SHOT.smashMaxDistM ? "smash" : requested;
+): RallyShot {
+  const smash = requested !== "drop" && ballHeight > SHOT.smashHeight && distToNet <= SHOT.smashMaxDistM;
+  return smash ? "smash" : requested;
 }
 
-/** Where a shot is struck: ball height and distance (m) to the net plane on the hitter's side. */
-export interface ShotContact {
-  y: number;
-  distToNet: number;
+// ── Ballistics ───────────────────────────────────────────────────────────────
+//
+// The physics steps v = (v + g·dt) / (1 + c·dt), then p = p + v·dt. Summed over n steps that is exactly
+//   p(t) = p0 + (v0 + g/c)·k(t) - (g/c)·t,   k(t) = (1 - e^{-λt}) / c,   λ = ln(1 + c·dt) / dt
+// (g on y only), so launches solved with it land where the simulated ball does.
+
+const DRAG = BALL.linearDamping;
+const DECAY = Math.log(1 + DRAG * TICK_DT) / TICK_DT;
+
+/** Metres covered in t seconds per m/s of launch speed, under the ball's drag. */
+export function carry(t: number): number {
+  return (1 - Math.exp(-DECAY * t)) / DRAG;
 }
+
+/** Seconds a ball launched at `speed` takes to cover `dist`; Infinity if the drag stops it first. */
+export function timeToCover(dist: number, speed: number): number {
+  const k = (DRAG * dist) / speed;
+  return k < 1 ? -Math.log(1 - k) / DECAY : Infinity;
+}
+
+/** Launch velocity that takes the ball from `from` to `to` in `t` seconds. */
+export function velocityTo(from: Vec3, to: Vec3, t: number): Vec3 {
+  const k = carry(t);
+  return {
+    x: (to.x - from.x) / k,
+    y: (to.y - from.y + (GRAVITY / DRAG) * t) / k - GRAVITY / DRAG,
+    z: (to.z - from.z) / k,
+  };
+}
+
+/** Height of a ball launched from y at vy, t seconds on. */
+export function heightAfter(y: number, vy: number, t: number): number {
+  return y + (vy + GRAVITY / DRAG) * carry(t) - (GRAVITY / DRAG) * t;
+}
+
+/** Height (m) at which the flight from `from` to `to` in `t` seconds crosses the net, or null if it does not. */
+export function heightOverNet(from: Vec3, to: Vec3, t: number): number | null {
+  if (from.z * to.z >= 0) return null;
+  const v = velocityTo(from, to, t);
+  return heightAfter(from.y, v.y, timeToCover(Math.abs(from.z), Math.abs(v.z)));
+}
+
+/** Longest flight (s) the solver considers: far beyond any Shot. */
+const MAX_FLIGHT_S = 4;
 
 /**
- * The share of its launch speed a ball keeps on average over t seconds of flight, allowing
- * for SHOT.dragAllowance (exponential decay): (1 - e^{-ct}) / (ct), 1 with no drag.
+ * The quickest flight (s) from `from` to `to` that takes at least `minT` and crosses the net at
+ * least `clear` above its tape. A longer flight between the same points always passes higher.
  */
-export function dragKeep(t: number): number {
-  const ct = SHOT.dragAllowance * t;
-  return ct > 1e-9 ? (1 - Math.exp(-ct)) / ct : 1;
-}
-
-/**
- * Vertical launch speed for a ball struck at contactY, distToNet from the net, approaching it
- * at speedTowardNet (the horizontal speed component toward the net), to pass the net plane
- * `clearance` above the tape. Solved under exact linear drag (dv/dt = -c·v, plus gravity on y),
- * the ball's own damping in the physics: the time to the net is -ln(1 - c·d/v)/c, and the
- * vertical rise over it is damped too. A ball too slow to ever reach the net (c·d/v >= 0.95)
- * is solved for a 3 s flight instead, so the lift stays finite.
- *
- * The tape is taken at its centre height (COURT.netHeight), not at netHeightAt(crossing x):
- * the crossing point is not known here (off-timing turns the aim afterwards), and the net
- * rises only 4 cm to the posts, well inside both margins (0.45 m for Drives and Lobs, 0.15 m
- * for Smashes), so a shot aimed down the line still clears it.
- */
-export function clearanceLift(
-  contactY: number,
-  distToNet: number,
-  speedTowardNet: number,
-  clearance: number = SHOT.netClearance,
-): number {
-  const c = SHOT.dragAllowance;
-  const k = (c * distToNet) / speedTowardNet;
-  const t = k < 0.95 ? -Math.log(1 - k) / c : 3;
-  const e = (1 - Math.exp(-c * t)) / c;
-  return (COURT.netHeight + clearance - contactY + (GRAVITY * t) / c) / e - GRAVITY / c;
-}
-
-/** |aim.z|, floored at SHOT.minAimTowardNet so a near-sideways aim can't ask for an unbounded shot. */
-const towardNet = (aim: Vec2) => Math.max(Math.abs(aim.z), SHOT.minAimTowardNet);
-
-/**
- * Horizontal launch speed for a Lob struck at contactY, distToNet from the net, along `aim`,
- * to land depthPastNet (m, along z) beyond the net: drag-free flight time with SHOT.lob.lift
- * under GRAVITY down to the ball's radius, horizontal distance allowing for drag. Clamped to
- * [SHOT.lob.minPower, SHOT.lob.maxPower].
- */
-export function lobPower(contactY: number, distToNet: number, aim: Vec2, depthPastNet: number): number {
-  const vy = SHOT.lob.lift;
-  const drop = Math.max(0, contactY - BALL.radius);
-  const t = (vy + Math.sqrt(vy * vy + 2 * GRAVITY * drop)) / GRAVITY;
-  const range = (distToNet + depthPastNet) / towardNet(aim);
-  return clamp(range / (t * dragKeep(t)), SHOT.lob.minPower, SHOT.lob.maxPower);
-}
-
-/**
- * Ball velocity for a shot. `aim` is a unit world-space XZ direction. Off-timing rotates the aim
- * around +Y by aimErrorDeg. Sign convention: with x' = x·cos a - z·sin a, early uses
- * a = +aimErrorDeg (aim +z drifts to x < 0) and late uses a = -aimErrorDeg (x > 0).
- * An off-timed Drive or Smash scales its power and lift by 1 - (1 - factor)·severity
- * (`severity` from offTimingSeverity, 1 by default: the full SHOT.offTiming factors).
- * With a `contact` on the hitter's side:
- * - a Drive gets at least the lift to clear the net at its (off-timed) power, by a margin of
- *   SHOT.netClearance - 0.6·severity: a slightly mistimed Drive still clears, a badly mistimed
- *   one can find the net;
- * - a Lob's power is solved to land SHOT.lobDepthPastNet past the net, minus (early) or plus
- *   (late) SHOT.offTiming.lobDepthErrorM, with the table lift (raised to clear the net if needed);
- * - a Smash's lift is raised, if needed, to pass SHOT.smashNetMargin above the tape.
- * Without a contact, every shot uses its table power and lift, scaled when off-timed.
- */
-export function shotVelocity(
-  kind: "drive" | "lob" | "smash",
-  timing: Timing,
-  aim: Vec2,
-  contact?: ShotContact,
-  severity = 1,
-): Vec3 {
-  const base = SHOT[kind];
-  const off = timing !== "perfect";
-  const deg = timing === "early" ? SHOT.offTiming.aimErrorDeg : timing === "late" ? -SHOT.offTiming.aimErrorDeg : 0;
-  const a = (deg * Math.PI) / 180;
-  const cos = Math.cos(a);
-  const sin = Math.sin(a);
-  const dir: Vec2 = { x: aim.x * cos - aim.z * sin, z: aim.x * sin + aim.z * cos };
-  const hasContact = contact !== undefined && contact.distToNet > 0;
-
-  let power: number = base.power;
-  let lift: number = base.lift;
-  if (kind === "lob" && hasContact) {
-    const err = SHOT.offTiming.lobDepthErrorM;
-    const depth = SHOT.lobDepthPastNet + (timing === "early" ? -err : timing === "late" ? err : 0);
-    power = lobPower(contact.y, contact.distToNet, dir, depth);
-    lift = Math.max(lift, clearanceLift(contact.y, contact.distToNet, towardNet(dir) * power));
-  } else {
-    const sev = off ? severity : 0;
-    power *= 1 - (1 - SHOT.offTiming.power) * sev;
-    lift *= 1 - (1 - SHOT.offTiming.lift) * sev;
-    if (kind === "drive" && hasContact) {
-      const margin = SHOT.netClearance - 0.6 * sev;
-      lift = Math.max(lift, clearanceLift(contact.y, contact.distToNet, towardNet(dir) * power, margin));
-    }
-    if (kind === "smash" && hasContact) {
-      const floor = clearanceLift(contact.y, contact.distToNet, towardNet(dir) * power, SHOT.smashNetMargin);
-      lift = Math.max(lift, floor);
-    }
+export function flightTime(from: Vec3, to: Vec3, minT: number, clear: number): number {
+  if (from.z * to.z >= 0) return minT;
+  const crossX = from.x + ((to.x - from.x) * from.z) / (from.z - to.z);
+  const need = netHeightAt(crossX) + BALL.radius + clear;
+  if (heightOverNet(from, to, minT)! >= need) return minT;
+  let lo = minT;
+  let hi = MAX_FLIGHT_S;
+  for (let i = 0; i < 24; i++) {
+    const mid = (lo + hi) / 2;
+    if (heightOverNet(from, to, mid)! >= need) hi = mid;
+    else lo = mid;
   }
-  return { x: dir.x * power, y: lift, z: dir.z * power };
+  return hi;
+}
+
+/** The ground target a Shot of this kind will really go for: inside the court, at a depth that suits it. */
+export function clampTarget(kind: RallyShot, target: Vec2, side: -1 | 1): Vec2 {
+  const { minDepth, maxDepth } = SHOT[kind];
+  const maxX = COURT.width / 2 - SHOT.sideMargin;
+  return { x: clamp(target.x, -maxX, maxX), z: -side * clamp(-side * target.z, minDepth, maxDepth) };
+}
+
+export interface Launch {
+  vel: Vec3;
+  /** Spin (rad/s), world axes. */
+  spin: Vec3;
+  /** The ball's restitution until the next hit. */
+  bounce: number;
+  /** Where the ball should first land. */
+  landing: Vec2;
+}
+
+/**
+ * How a Shot leaves the racket. `from` is the ball at the hit, `target` the ground point the
+ * player pointed at, `side` the z-sign of their half. `tClosest` is the swing's time to closest
+ * approach (0 = perfect): beyond the perfect window the Shot misses its target by its severity,
+ * turned to one side and short (early) or long (late). A `hot` Shot is HEAT.power faster. Pure.
+ */
+export function launchShot(
+  kind: RallyShot,
+  from: Vec3,
+  target: Vec2,
+  side: -1 | 1,
+  tClosest = 0,
+  hot = false,
+): Launch {
+  const off = SHOT.offTiming;
+  const severity = offTimingSeverity(tClosest);
+  const early = tClosest > 0;
+  const aim = clampTarget(kind, target, side);
+  // Turn and stretch the line to the target. With x' = x·cos a - z·sin a, early turns by +a and late by -a.
+  const a = ((early ? off.aimErrorDeg : -off.aimErrorDeg) * severity * Math.PI) / 180;
+  const range = 1 + (early ? -off.short : off.long) * severity;
+  const dx = (aim.x - from.x) * range;
+  const dz = (aim.z - from.z) * range;
+  const landing = {
+    x: from.x + dx * Math.cos(a) - dz * Math.sin(a),
+    z: from.z + dx * Math.sin(a) + dz * Math.cos(a),
+  };
+  const to = { x: landing.x, y: BALL.radius, z: landing.z };
+  const minT = kind === "lob" ? lobTime(from.y) : timeAtSpeed(from, to, SHOT[kind].speed * (hot ? HEAT.power : 1));
+  const sloppy = kind === "drop" ? SHOT.drop.sitUp : -off.net;
+  const clear = hot ? HEAT.clear : SHOT[kind].clear;
+  const t = flightTime(from, to, minT, clear + sloppy * severity);
+  const bounce = bounceOf(kind, severity, hot);
+  return { vel: velocityTo(from, to, t), spin: spinFor(kind, from, to), bounce, landing };
+}
+
+/** The ball's restitution after a Shot: a Drop dies unless mistimed, a Smash stays low unless hot. */
+function bounceOf(kind: RallyShot, severity: number, hot: boolean): number {
+  if (kind === "drop") return SHOT.drop.bounce + (BALL.restitution - SHOT.drop.bounce) * severity;
+  if (kind === "smash") return hot ? SHOT.smash.hotBounce : SHOT.smash.bounce;
+  return BALL.restitution;
+}
+
+/** Seconds from `from` to `to` for a ball struck at `speed` along the straight line between them. */
+function timeAtSpeed(from: Vec3, to: Vec3, speed: number): number {
+  const dist = Math.hypot(to.x - from.x, to.y - from.y, to.z - from.z);
+  return Math.max(TICK_DT, Math.min(1.5, timeToCover(dist, speed)));
+}
+
+/** Seconds a Lob struck at height y is in the air: up to SHOT.lob.apex, then down. */
+function lobTime(y: number): number {
+  const { apex } = SHOT.lob;
+  return Math.sqrt((2 * Math.max(0.5, apex - y)) / GRAVITY) + Math.sqrt((2 * apex) / GRAVITY);
+}
+
+/** A Drop spins backwards about the horizontal axis across its flight; the other Shots are struck flat. */
+function spinFor(kind: ShotKind, from: Vec3, to: Vec3): Vec3 {
+  const len = Math.hypot(to.x - from.x, to.z - from.z);
+  if (kind !== "drop" || len < 1e-6) return { x: 0, y: 0, z: 0 };
+  // Rolling forward along d spins about up × d = (d.z, 0, -d.x): backspin is its opposite.
+  const w = SHOT.drop.backspin / len;
+  return { x: -(to.z - from.z) * w, y: 0, z: (to.x - from.x) * w };
+}
+
+/** Launch velocity of a serve struck at `from` to land on `landing`. */
+export function launchServe(from: Vec3, landing: Vec2): Vec3 {
+  const to = { x: landing.x, y: BALL.radius, z: landing.z };
+  const t = flightTime(from, to, timeAtSpeed(from, to, SHOT.serve.speed), SHOT.serve.clear);
+  return velocityTo(from, to, t);
 }
 
 /** Toss height above SERVE.height at t seconds after the toss starts (kinematic). */

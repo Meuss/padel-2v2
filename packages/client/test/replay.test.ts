@@ -1,9 +1,11 @@
 import {
+  NOTABLE_RALLY_SHOTS,
   REPLAY_DELAY_MS,
   REPLAY_MAX_MS,
   REPLAY_SPEED,
   clipFor,
   isNotable,
+  REPLAY_TAIL_MS,
   replayLengthMs,
   type MatchMsg,
   type ShotEvent,
@@ -12,7 +14,6 @@ import {
 } from "@padel/shared";
 import { describe, expect, it } from "vitest";
 import {
-  clipTime,
   isPlaying,
   nextState,
   pointOutcome,
@@ -22,6 +23,7 @@ import {
 import { RECORD_MS, ReplayRecorder } from "../src/replay/recorder.js";
 import { FINAL_DELAY_MS, finalDue } from "../src/replay/controller.js";
 import { ReplayPlayer } from "../src/replay/player.js";
+import { FAST_RATE, SLOW_RATE, timeWarp } from "../src/replay/warp.js";
 
 function msg(over: Partial<MatchMsg> = {}): MatchMsg {
   return {
@@ -40,6 +42,7 @@ function msg(over: Partial<MatchMsg> = {}): MatchMsg {
     event: null,
     eventKind: null,
     eventTeam: null,
+    pointTag: null,
     reason: null,
     highlight: null,
     winner: null,
@@ -49,7 +52,7 @@ function msg(over: Partial<MatchMsg> = {}): MatchMsg {
 }
 
 function shot(slot: Slot, kind: ShotEvent["kind"]): ShotEvent {
-  return { slot, kind, timing: "perfect", pos: { x: 0, y: 1, z: 0 } };
+  return { slot, kind, timing: "perfect", pos: { x: 0, y: 1, z: 0 }, speed: 12, hot: false };
 }
 
 function snap(serverTime: number, over: Partial<SnapshotMsg> = {}): SnapshotMsg {
@@ -58,23 +61,27 @@ function snap(serverTime: number, over: Partial<SnapshotMsg> = {}): SnapshotMsg 
     tick: serverTime / 50,
     serverTime,
     ball: { pos: { x: serverTime / 1000, y: 1, z: 0 }, vel: { x: 0, y: 0, z: 0 } },
-    players: [{ slot: "A1", pos: { x: 0, y: 0, z: -serverTime / 1000 }, yaw: 0 }],
+    players: [{ slot: "A1", pos: { x: 0, y: 0, z: -serverTime / 1000 }, yaw: 0, vel: { x: 0, z: 0 }, dash: 0, dashCd: 0, heat: 0 }],
     ...over,
   };
 }
 
-const plain = { shots: 2, lastWinnerShot: "drive" as const, goldenPoint: false, matchPoint: false };
+const plain = { shots: 2, tag: null, hot: false, goldenPoint: false, matchPoint: false };
 
 describe("isNotable", () => {
   it("a short, plain point is not notable", () => {
     expect(isNotable(plain)).toBe(false);
-    expect(isNotable({ ...plain, shots: 5 })).toBe(false);
+    expect(isNotable({ ...plain, shots: NOTABLE_RALLY_SHOTS - 1 })).toBe(false);
   });
-  it("a rally of at least 6 shots is", () => {
-    expect(isNotable({ ...plain, shots: 6 })).toBe(true);
+  it("a long rally is", () => {
+    expect(isNotable({ ...plain, shots: NOTABLE_RALLY_SHOTS })).toBe(true);
   });
-  it("a point won on a Smash is", () => {
-    expect(isNotable({ ...plain, lastWinnerShot: "smash" })).toBe(true);
+  it.each(["ace", "byThree", "drop", "longRally"] as const)("a special point is: %s", (tag) => {
+    expect(isNotable({ ...plain, tag })).toBe(true);
+  });
+  it("a Smash winner is only when it was hot", () => {
+    expect(isNotable({ ...plain, tag: "smash" })).toBe(false);
+    expect(isNotable({ ...plain, tag: "smash", hot: true })).toBe(true);
   });
   it("the golden point is", () => {
     expect(isNotable({ ...plain, goldenPoint: true })).toBe(true);
@@ -109,11 +116,11 @@ describe("pointOutcome", () => {
 
 describe("clipFor", () => {
   it("starts 0.6 s before the serve of a short point", () => {
-    expect(clipFor(10_000, 12_000)).toEqual({ fromMs: 9_400, toMs: 12_000 });
+    expect(clipFor(10_000, 12_000)).toEqual({ fromMs: 9_400, toMs: 12_000 + REPLAY_TAIL_MS });
   });
-  it("keeps only the last 4.5 s of a long point (or one whose serve was never seen)", () => {
-    expect(clipFor(10_000, 20_000)).toEqual({ fromMs: 20_000 - REPLAY_MAX_MS, toMs: 20_000 });
-    expect(clipFor(null, 20_000)).toEqual({ fromMs: 20_000 - REPLAY_MAX_MS, toMs: 20_000 });
+  it("shows only the last 4.5 s of a long point (or one whose serve was never seen)", () => {
+    expect(clipFor(10_000, 20_000)).toEqual({ fromMs: 20_000 - REPLAY_MAX_MS, toMs: 20_000 + REPLAY_TAIL_MS });
+    expect(clipFor(null, 20_000)).toEqual({ fromMs: 20_000 - REPLAY_MAX_MS, toMs: 20_000 + REPLAY_TAIL_MS });
   });
 });
 
@@ -128,7 +135,7 @@ describe("nextState", () => {
 
   it("live goes to replay on a notable point end, starting after the delay", () => {
     const s = replaying();
-    expect(s).toEqual({ mode: "replay", fromMs: 10_400, toMs: 14_000, startedAtMs: T + REPLAY_DELAY_MS });
+    expect(s).toEqual({ mode: "replay", fromMs: 10_400, toMs: 14_000 + REPLAY_TAIL_MS, startedAtMs: T + REPLAY_DELAY_MS });
     expect(isPlaying(s, T + REPLAY_DELAY_MS - 1)).toBe(false);
     expect(isPlaying(s, T + REPLAY_DELAY_MS)).toBe(true);
   });
@@ -137,12 +144,10 @@ describe("nextState", () => {
     expect(nextState(live, { ...notableEnd, notable: false }, T)).toBe(live);
   });
 
-  it("plays the clip at 0.85× speed and ends with it", () => {
+  it("lasts as long as the clip at 0.85× speed", () => {
     const s = replaying();
     const start = T + REPLAY_DELAY_MS;
-    expect(clipTime(s, start)).toBe(10_400);
-    expect(clipTime(s, start + 1000)).toBeCloseTo(10_400 + 1000 * REPLAY_SPEED);
-    const length = (14_000 - 10_400) / REPLAY_SPEED;
+    const length = (14_000 + REPLAY_TAIL_MS - 10_400) / REPLAY_SPEED;
     expect(nextState(s, tick, start + length - 1)).toBe(s);
     expect(nextState(s, tick, start + length)).toEqual(live);
   });
@@ -184,6 +189,40 @@ describe("nextState", () => {
   });
 });
 
+describe("timeWarp", () => {
+  const [from, to] = [10_000, 14_500];
+  const total = (to - from) / REPLAY_SPEED;
+  /** Playback speed around `elapsed`. */
+  const rate = (w: ReturnType<typeof timeWarp>, elapsed: number) => (w.at(elapsed + 5) - w.at(elapsed - 5)) / 10;
+
+  it("plays evenly without a winning shot to dwell on", () => {
+    const w = timeWarp(from, to, null);
+    expect(w.at(0)).toBe(from);
+    expect(w.at(1000)).toBeCloseTo(from + 1000 * REPLAY_SPEED);
+    expect(w.slowness(1000)).toBe(0);
+  });
+
+  it.each([10_200, 12_000, 13_800, 14_400])("starts and ends on time, always forward, with the hit at %i", (hit) => {
+    const w = timeWarp(from, to, hit);
+    expect(w.at(0)).toBeCloseTo(from);
+    expect(w.at(total)).toBeCloseTo(to);
+    for (let e = 0, last = from - 1; e <= total; e += 20) {
+      expect(w.at(e)).toBeGreaterThan(last);
+      last = w.at(e);
+    }
+  });
+
+  it("goes into slow motion around the winning shot, and hurries the rest only a little", () => {
+    const hit = 13_000;
+    const w = timeWarp(from, to, hit);
+    let atHit = 0;
+    while (w.at(atHit) < hit) atHit += 5;
+    expect(w.slowness(atHit)).toBeGreaterThan(0.9);
+    expect(rate(w, atHit)).toBeCloseTo(SLOW_RATE, 1);
+    expect(rate(w, 200)).toBeCloseTo(FAST_RATE, 1);
+  });
+});
+
 describe("ReplayRecorder", () => {
   it("keeps 8 s of snapshots and drops older frames", () => {
     const r = new ReplayRecorder();
@@ -201,12 +240,12 @@ describe("ReplayRecorder", () => {
     r.add(snap(2000, { shots: [shot("A2", "smash")] }));
     r.add(snap(2500, { shots: [shot("B2", "lob")] }));
     expect(r.pointStartMs).toBe(1000);
-    expect(r.pointSummary("A")).toEqual({ shots: 4, lastWinnerShot: "smash" });
-    expect(r.pointSummary("B")).toEqual({ shots: 4, lastWinnerShot: "lob" });
+    expect(r.pointSummary("A")).toEqual({ shots: 4, lastWinnerShot: "smash", winnerSlot: "A2", winnerShotMs: 2000, hot: false });
+    expect(r.pointSummary("B")).toEqual({ shots: 4, lastWinnerShot: "lob", winnerSlot: "B2", winnerShotMs: 2500, hot: false });
     // A new serve starts a new point.
     r.add(snap(5000, { shots: [shot("B1", "serve")] }));
     expect(r.pointStartMs).toBe(5000);
-    expect(r.pointSummary("A")).toEqual({ shots: 1, lastWinnerShot: null });
+    expect(r.pointSummary("A")).toEqual({ shots: 1, lastWinnerShot: null, winnerSlot: null, winnerShotMs: null, hot: false });
   });
 
   it("forgets everything on reset", () => {
@@ -262,7 +301,7 @@ describe("a Bot's toss after a notable point", () => {
     // Still playing just before the toss, and over by the tick at the toss: the clip reached its end.
     expect(nextState(s, { t: "tick" }, botToss - 20).mode).toBe("replay");
     expect(nextState(s, { t: "tick" }, botToss).mode).toBe("live");
-    if (s.mode === "replay") expect(clipTime(s, botToss)).toBeCloseTo(pointEndMs);
+    if (s.mode === "replay") expect(timeWarp(s.fromMs, s.toMs, 15_000).at(botToss - s.startedAtMs)).toBeCloseTo(pointEndMs + REPLAY_TAIL_MS);
   });
 });
 

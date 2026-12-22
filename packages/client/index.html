@@ -4,6 +4,12 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Meuss Padel Club</title>
+    <!-- The ball and its seam, inline: no request. -->
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%23e4f222'/%3E%3Cg fill='none' stroke='%230f1a33' stroke-width='2.6'%3E%3Cpath d='M6.5 5.2a15 15 0 0 1 0 21.6M25.5 5.2a15 15 0 0 0 0 21.6'/%3E%3C/g%3E%3C/svg%3E"
+    />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -66,7 +72,14 @@
     <div id="app"></div>
     <div id="labels"></div>
     <div id="reactions"></div>
+    <div id="status"></div>
     <div id="reactbar"></div>
+    <div id="rallycount" class="bug-panel"></div>
+    <!-- Top centre, stacked: a short notice, the coaching line. -->
+    <div id="topline">
+      <div id="notice" class="bug-panel" role="status" aria-live="polite"></div>
+      <div id="coach" class="bug-panel"></div>
+    </div>
     <div id="conn" class="bug-panel" role="status" aria-live="polite">
       <span class="dot" aria-hidden="true"></span><span id="conn-label">Reconnecting…</span>
     </div>
@@ -74,6 +87,7 @@
       <div id="replaytag" role="status" aria-label="Replay">
         <div class="rp-tag"><span class="rp-dot" aria-hidden="true"></span>Replay</div>
         <div class="rp-skip"><kbd>Enter</kbd> to skip</div>
+        <div class="rp-skip rp-serve"><kbd>Space</kbd> to serve</div>
       </div>
       <div id="watching" class="bug-panel"><span class="n" id="watching-n">0</span><span class="label">watching</span></div>
       <button id="mutebtn" class="ghost-btn" type="button" title="Sound (M)" aria-label="Sound" aria-pressed="true">
@@ -92,22 +106,21 @@
     <div id="ctl-legend" role="group" aria-label="Controls"></div>
     <!-- The join screen, over the live arena: the form, the loading state and the reload state share it. -->
     <div id="join" class="show" data-view="form">
-      <div class="join-col">
-        <h1 class="join-mark"><span>Meuss</span> <span>Padel</span> <span>Club</span></h1>
+      <h1 class="join-mark"><span>Meuss</span> <span>Padel</span> <span>Club</span></h1>
+      <div class="join-row">
         <form id="join-form" class="join-form" novalidate>
-          <label class="join-label" for="nick-input">Nickname</label>
-          <input
-            id="nick-input"
-            maxlength="64"
-            autocomplete="off"
-            autocapitalize="off"
-            spellcheck="false"
-            enterkeyhint="go"
-            aria-describedby="nick-count nick-msg"
-          />
-          <div class="join-meta">
-            <p id="nick-msg" role="alert"></p>
+          <div class="join-field">
+            <label class="join-label" for="nick-input">Nickname</label>
             <span id="nick-count">0/16</span>
+            <input
+              id="nick-input"
+              maxlength="64"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              enterkeyhint="go"
+              aria-describedby="nick-count nick-msg"
+            />
           </div>
           <button id="nick-go" type="submit">Play</button>
         </form>
@@ -115,15 +128,18 @@
           <div class="join-bar" aria-hidden="true"></div>
           <h2 id="loading-title">Waking up the server…</h2>
           <p>
-            The free server sleeps when nobody plays. Waking it can take up to a minute; after
-            that it's quick.
+            <span id="loading-hint">Connecting…</span> The free server sleeps when nobody plays; waking it can take
+            up to a minute.
           </p>
-          <p class="join-hint" id="loading-hint">Connecting…</p>
         </div>
         <ul id="join-controls" class="join-controls" aria-label="Controls"></ul>
+      </div>
+      <div class="join-foot">
+        <p id="nick-msg" role="alert"></p>
         <p id="join-room" class="join-room"></p>
       </div>
     </div>
+    <div id="speed" class="bug-panel"></div>
     <div id="scorebug" class="bug-panel"></div>
     <div id="banner"></div>
     <div id="serveprompt" class="bug-panel" role="status" aria-live="polite"></div>

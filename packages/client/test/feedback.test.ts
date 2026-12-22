@@ -2,7 +2,8 @@ import * as THREE from "three";
 import { describe, expect, it } from "vitest";
 import type { ContactEvent, ShotEvent } from "@padel/shared";
 import { EventQueue } from "../src/events.js";
-import { Feedback, timingArcColor, trailOpacity } from "../src/world/feedback.js";
+import { Feedback, hitStopShare, labelOffset, timingArcColor } from "../src/world/feedback.js";
+import { trailLook, trailOpacity } from "../src/world/trail.js";
 import { PALETTE } from "../src/world/palette.js";
 
 const shot = (kind: ShotEvent["kind"], timing: ShotEvent["timing"] = "perfect"): ShotEvent => ({
@@ -22,22 +23,49 @@ describe("timingArcColor", () => {
   });
 });
 
-describe("trailOpacity", () => {
-  it("fades from 1 to 0 over 0.35 s", () => {
-    expect(trailOpacity(0, "drive")).toBe(1);
-    expect(trailOpacity(0.175, "drive")).toBeCloseTo(0.5);
-    expect(trailOpacity(0.35, "drive")).toBe(0);
-    expect(trailOpacity(1, "lob")).toBe(0);
+describe("trail", () => {
+  const look = () => ({ fadeS: 0, halfWidth: 0, opacity: 0, heat: 0 });
+
+  it("fades from 1 to 0 over the look's fade time, clamping negative ages", () => {
+    expect(trailOpacity(0, 0.2)).toBe(1);
+    expect(trailOpacity(-0.1, 0.2)).toBe(1);
+    expect(trailOpacity(0.1, 0.2)).toBeGreaterThan(0);
+    expect(trailOpacity(0.1, 0.2)).toBeLessThan(1);
+    expect(trailOpacity(0.2, 0.2)).toBe(0);
   });
 
-  it("lasts 0.5 s after a smash", () => {
-    expect(trailOpacity(0.35, "smash")).toBeGreaterThan(0);
-    expect(trailOpacity(0.25, "smash")).toBeCloseTo(0.5);
-    expect(trailOpacity(0.5, "smash")).toBe(0);
+  it("grows longer and brighter with speed, and hot shots burn", () => {
+    const [slow, fast, hot] = [trailLook(6, false, look()), trailLook(28, false, look()), trailLook(28, true, look())];
+    expect(fast.fadeS).toBeGreaterThan(slow.fadeS);
+    expect(fast.opacity).toBeGreaterThan(slow.opacity);
+    expect(hot.fadeS).toBeGreaterThan(fast.fadeS);
+    expect(hot.heat).toBeGreaterThan(slow.heat);
+  });
+});
+
+describe("labelOffset", () => {
+  it("sits beside the hitter, away from the ball", () => {
+    expect(labelOffset(0, 1)).toBeLessThan(-1);
+    expect(labelOffset(0, -1)).toBeGreaterThan(1);
   });
 
-  it("clamps negative ages to full opacity", () => {
-    expect(trailOpacity(-0.1, "drive")).toBe(1);
+  it("goes toward the middle for a hitter out wide, past the ball if it is there", () => {
+    for (const x of [-4.6, -2.5, 2.5, 4.6]) {
+      for (const reach of [-2, -0.6, 0.6, 2]) {
+        const at = x + labelOffset(x, x + reach);
+        expect(Math.abs(at)).toBeLessThan(Math.abs(x) + 1e-9);
+        expect(Math.abs(at - x - reach)).toBeGreaterThan(0.6);
+      }
+    }
+  });
+});
+
+describe("hitStopShare", () => {
+  it("holds the ball on the strings, then catches up within a fifth of a second", () => {
+    expect(hitStopShare(0)).toBe(0);
+    expect(hitStopShare(0.04)).toBe(0);
+    expect(hitStopShare(0.1)).toBeGreaterThan(0.4);
+    expect(hitStopShare(0.2)).toBe(1);
   });
 });
 
@@ -47,17 +75,87 @@ describe("Feedback", () => {
     expect(f.update(1 / 60).shake).toBe(0);
   });
 
-  it("shakes 0.06 m on a smash, decaying to zero over 0.25 s", () => {
+  it("knocks the camera on our own Smash, more than on another's, and settles within 0.25 s", () => {
     const f = new Feedback(new THREE.Scene(), "high");
-    f.shot(shot("smash"), { x: 0, z: -5 });
-    const first = f.update(0).shake;
-    expect(first).toBeCloseTo(0.06);
+    f.shot(shot("smash"), { x: 0, z: -5 }, true);
+    const own = f.update(0).shake;
+    expect(own).toBeCloseTo(0.05);
     const mid = f.update(0.1).shake;
     expect(mid).toBeGreaterThan(0);
-    expect(mid).toBeLessThan(first);
-    expect(f.update(0.1).shake).toBeLessThan(mid);
-    expect(f.update(0.06).shake).toBe(0);
-    expect(f.update(1).shake).toBe(0);
+    expect(mid).toBeLessThan(own);
+    expect(f.update(0.15).shake).toBe(0);
+    f.shot(shot("smash"), { x: 0, z: -5 }, false);
+    const other = f.update(0).shake;
+    expect(other).toBeGreaterThan(0);
+    expect(other).toBeLessThan(own);
+  });
+
+  it("neither shakes nor holds the ball under reduced motion", () => {
+    const f = new Feedback(new THREE.Scene(), "high");
+    f.setReducedMotion(true);
+    f.shot(shot("smash"), { x: 0, z: -5 }, true);
+    expect(f.update(0).shake).toBe(0);
+    expect(f.drawAt(1, 2, 3, new THREE.Vector3()).toArray()).toEqual([1, 2, 3]);
+  });
+
+  it("holds the ball only for our own Smash", () => {
+    const f = new Feedback(new THREE.Scene(), "high");
+    f.shot(shot("smash"), { x: 0, z: -5 }, false);
+    expect(f.drawAt(1, 2, -3, new THREE.Vector3()).toArray()).toEqual([1, 2, -3]);
+    f.shot(shot("smash"), { x: 0, z: -5 }, true);
+    expect(f.drawAt(1, 2, -3, new THREE.Vector3()).toArray()).toEqual([0, 1, -5]);
+    f.update(0.3);
+    expect(f.drawAt(1, 2, -3, new THREE.Vector3()).toArray()).toEqual([1, 2, -3]);
+  });
+
+  it("writes the Timing on the turf for our own Shots only", () => {
+    const scene = new THREE.Scene();
+    const f = new Feedback(scene, "high");
+    const shown = (name: string) => scene.children.filter((o) => o.name === name && o.visible).length;
+    f.shot(shot("drive", "late"), { x: 0, z: -5 });
+    expect([shown("timing-arc"), shown("timing-label")]).toEqual([1, 0]);
+    f.shot(shot("drive", "late"), { x: 0, z: -5 }, true);
+    expect([shown("timing-arc"), shown("timing-label")]).toEqual([2, 1]);
+  });
+
+  it("leaves no trail while a new ball is carried to the server", () => {
+    const scene = new THREE.Scene();
+    const f = new Feedback(scene, "high");
+    const trail = scene.getObjectByName("ball-trail")!;
+    f.setHeld(true);
+    for (let i = 0; i < 6; i++) {
+      f.setBall(0, 1, -i);
+      f.update(1 / 60);
+      expect(trail.visible).toBe(false);
+    }
+    f.setHeld(false);
+    f.setBall(0, 1.2, -6);
+    expect(trail.visible).toBe(true);
+  });
+
+  describe("by three", () => {
+    /** Fly the ball from the far half up and over the back wall, after a bounce there or not. */
+    const leave = (kind: ShotEvent["kind"], bounce: boolean) => {
+      const f = new Feedback(new THREE.Scene(), "high");
+      let n = 0;
+      f.onByThree = () => n++;
+      f.shot(shot(kind), { x: 0, z: -5 });
+      if (bounce) f.contact({ surface: "floor", pos: { x: 0, y: 0, z: 6 }, speed: 20 });
+      for (let i = 0; i <= 30; i++) {
+        f.setBall(0, 1 + i * 0.2, 6 + i * 0.3);
+        f.update(1 / 60);
+      }
+      return n;
+    };
+
+    it("fires once as a Smash that bounced in leaves the Cage", () => {
+      expect(leave("smash", true)).toBe(1);
+    });
+
+    it("does not fire without the bounce, or for another Shot", () => {
+      expect(leave("smash", false)).toBe(0);
+      expect(leave("lob", true)).toBe(0);
+    });
   });
 
   it("reset hides the ball trail and ground marker until the ball is seen again", () => {
@@ -93,11 +191,16 @@ describe("Feedback", () => {
     };
     const before = count();
     const floor: ContactEvent = { surface: "floor", pos: { x: 1, y: 0, z: 2 }, speed: 10 };
+    const mesh: ContactEvent = { surface: "fence", pos: { x: 1, y: 3.5, z: 10 }, speed: 10 };
+    const net: ContactEvent = { surface: "net", pos: { x: 1, y: 0.8, z: 0 }, speed: 10 };
     const glass: ContactEvent = { surface: "glass", pos: { x: 1, y: 1.5, z: 10 }, speed: 10 };
     for (let i = 0; i < 50; i++) {
       f.shot(shot("smash"), { x: 0, z: -5 });
       f.contact(floor);
       f.contact(glass);
+      f.contact(mesh);
+      f.contact(net);
+      f.spectacle.byThree(0, 4, 10);
       f.setBall(i * 0.1, 1, 0);
       f.update(1 / 60);
     }

@@ -1,10 +1,10 @@
 import type { MatchMsg, MatchStats, Slot, Team } from "@padel/shared";
 import { describe, expect, it } from "vitest";
-import { finalModel, truncateName } from "../src/hud/finalcard.js";
+import { finalModel, matchClock, truncateName } from "../src/hud/finalcard.js";
 
 const STATS: MatchStats = {
-  A: { shots: 120, perfect: 47, smashes: 9, points: 30 },
-  B: { shots: 101, perfect: 22, smashes: 4, points: 21 },
+  A: { shots: 120, perfect: 47, smashes: 9, points: 30, fastestKmh: 121 },
+  B: { shots: 101, perfect: 22, smashes: 4, points: 21, fastestKmh: 98 },
   longestRally: 14,
   durationS: 612,
 };
@@ -26,6 +26,7 @@ function msg(over: Partial<MatchMsg> = {}): MatchMsg {
     event: "SET & MATCH",
     eventKind: "set",
     eventTeam: "A",
+    pointTag: null,
     reason: null,
     highlight: null,
     winner: "A",
@@ -72,11 +73,17 @@ describe("finalModel", () => {
 
   it("builds the stats rows, Azul then Rojo, with perfect shots as a rounded percentage", () => {
     const m = finalModel(msg(), FOUR)!;
-    expect(m.rows).toEqual([
+    expect(m.rows.map(({ label, a, b }) => [label, a, b])).toEqual([
+      ["POINTS WON", "30", "21"],
       // 47/120 = 39.17 %, 22/101 = 21.78 %
-      { label: "PERFECT SHOTS", a: "39%", b: "22%" },
-      { label: "SMASHES", a: "9", b: "4" },
-      { label: "LONGEST RALLY", a: "14", b: "14", shared: true },
+      ["PERFECT TIMING", "39%", "22%"],
+      ["SMASHES", "9", "4"],
+      ["FASTEST SHOT KM/H", "121", "98"],
+    ]);
+    expect(m.rows[2]!.share).toBeCloseTo(9 / 13);
+    expect(m.facts).toEqual([
+      { label: "LONGEST RALLY", value: "14 SHOTS" },
+      { label: "MATCH TIME", value: "10:12" },
     ]);
   });
 
@@ -84,7 +91,10 @@ describe("finalModel", () => {
     const stats = { ...STATS, A: { ...STATS.A, shots: 8, perfect: 1 }, B: { ...STATS.B, shots: 0, perfect: 0 } };
     const m = finalModel(msg({ stats }), FOUR)!;
     // 1/8 = 12.5 %
-    expect(m.rows[0]).toEqual({ label: "PERFECT SHOTS", a: "13%", b: "–" });
+    expect(m.rows[1]).toMatchObject({ a: "13%", b: "–" });
+    const idle = { ...STATS, A: { ...STATS.A, smashes: 0 }, B: { ...STATS.B, smashes: 0 } };
+    // Nobody has any: the bar is split evenly.
+    expect(finalModel(msg({ stats: idle }), FOUR)!.rows[2]!.share).toBe(0.5);
   });
 
   it("truncates long names to 14 characters with an ellipsis", () => {
@@ -99,6 +109,13 @@ describe("finalModel", () => {
   });
 });
 
+describe("matchClock", () => {
+  it("reads minutes and seconds", () => {
+    expect(matchClock(642)).toBe("10:42");
+    expect(matchClock(5.4)).toBe("0:05");
+  });
+});
+
 describe("truncateName", () => {
   it("keeps short names and never splits an emoji", () => {
     expect(truncateName("Ana")).toBe("Ana");
@@ -110,9 +127,9 @@ describe("finalModel short names", () => {
   it("shows a winning Bot by its surname, cut to the card's length like the name tags", () => {
     const names = new Map([
       ["A1", { name: "Shooter", team: "A" as const, isBot: false }],
-      ["A2", { name: "Bot Fribourg-Gottéron", team: "A" as const, isBot: true }],
+      ["A2", { name: "Bot Rosti Kartoffelpuffer", team: "A" as const, isBot: true }],
     ] as const);
-    expect(finalModel(msg(), new Map(names))!.names).toEqual(["Shooter", "FRIBOURG-GOTT…"]);
+    expect(finalModel(msg(), new Map(names))!.names).toEqual(["Shooter", "KARTOFFELPUFF…"]);
     const stan = new Map([["A1", { name: "Bot Stan Wawrinka", team: "A" as const, isBot: true }]] as const);
     expect(finalModel(msg(), new Map(stan))!.names).toEqual(["WAWRINKA"]);
   });

@@ -40,6 +40,11 @@ export class InterpBuffer {
     return this.time;
   }
 
+  /** Server time (ms) of the newest snapshot received, or null before any. */
+  get newestTime(): number | null {
+    return this.buf[this.buf.length - 1]?.serverTime ?? null;
+  }
+
   /** Forget everything (on a new welcome): a restarted server's clock starts elsewhere. */
   reset(): void {
     this.buf = [];
@@ -66,6 +71,12 @@ export class InterpBuffer {
     const target = this.buf[this.buf.length - 1]!.serverTime - INTERP_DELAY_MS;
     // Soft resync: nudge toward the target so we track the server without jumps.
     this.time += (target - this.time) * 0.1;
+  }
+
+  /** The last snapshot at or before the render time (the state the picture has reached), or null before any. */
+  reached(): SnapshotMsg | null {
+    for (let i = this.buf.length - 1; i >= 0; i--) if (this.buf[i]!.serverTime <= this.time) return this.buf[i]!;
+    return this.buf[0] ?? null;
   }
 
   /** Interpolated world state at the current render time, or null if unready. */

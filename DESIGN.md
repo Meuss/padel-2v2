@@ -22,9 +22,9 @@ colors:
 typography:
   display:
     fontFamily: "Barlow Condensed, Arial Narrow, sans-serif"
-    fontSize: "max(88px, 8.7 * min(1vw, 1.7778vh))"
+    fontSize: "calc(13 * min(1vw, 1.7778vh))"
     fontWeight: 700
-    lineHeight: 0.86
+    lineHeight: 0.8
     letterSpacing: "0"
   headline:
     fontFamily: "Barlow Semi Condensed, Barlow Condensed, Arial Narrow, sans-serif"
@@ -158,7 +158,7 @@ A night-arena palette: deep navy graphics and near-black steel over a saturated 
 - **Glass Tint** (glass-tint): the back and side glass.
 - **Night Sky** (sky): the void above the stands.
 - **LED Navy** (led-background): the perimeter and end boards, with white LED text.
-- **Timing Green / Timing Amber** (timing-perfect, timing-off): only the Timing arc and its label. Green means perfect; early and late share amber, and the label tells them apart.
+- **Timing Green / Timing Amber** (timing-perfect, timing-off): only the Timing arc and its label, the toss meter, and a coaching lesson done. Green means perfect; early and late share amber, and the label tells them apart.
 
 ### Named Rules
 **The Optic Is The Ball Rule.** Optic yellow belongs to the ball. In the HUD it appears only as a rule, the serve dot, a glyph highlight, a focus ring, or the outline or fill of the one action a screen asks for. It never fills a panel or a block of text.
@@ -175,7 +175,7 @@ A night-arena palette: deep navy graphics and near-black steel over a saturated 
 **Character:** Narrow, tall broadcast caps with no tracking on the big lettering and a little air on small labels. Every number is tabular, so scores never shift when they change.
 
 ### Hierarchy
-- **Display** (700, max(88px, 8.7ju), line-height 0.86): the stacked three-line MEUSS / PADEL / CLUB wordmark on the join screen. This is the only place the wordmark is drawn as type at this size.
+- **Display** (700, 13ju, line-height 0.8): the MEUSS PADEL CLUB wordmark, one line across the join screen. This is the only place the wordmark is drawn as type at this size.
 - **Headline** (Semi Condensed 700, 9.3vh, 0.01em): the Banner title (GAME, SET, FAULT). The Banner sub line is 500 at 4.8vh. The Final card score is 13vh at 700.
 - **Title** (Semi Condensed 700, clamp(17px, 2.9vh, 44px), tabular): score bug rows. Card and panel titles sit at 3.6 to 6vh, weight 700, tracked 0.05 to 0.08em.
 - **Body** (600 to 700, clamp(18px, 1.35vw, 30px), 0.06em): the serve prompt and other single-line broadcast calls.
@@ -191,9 +191,11 @@ A night-arena palette: deep navy graphics and near-black steel over a saturated 
 The HUD is a fixed overlay on a full-bleed WebGL canvas and is built for a desktop 16:9 window. Sizes scale with the viewport through `vh`, `vw` and clamp() so the graphics keep the comp's proportions from 1280×720 to 2560×1440. The join screen uses its own unit, `--ju` = min(1vw, 1.7778vh), which is one comp pixel × 16.
 
 - **Lower-third anchors:** the score bug sits bottom-left and the vote panel, controls legend and TAKE SEAT button sit bottom-right, all inset 4.9vw × 4.6vh. The score bug is 18.2vw wide (min 240px).
-- **Centre stage:** the Banner is centred at the bottom (66.7vw wide, 6.8vh up). The serve prompt is centred above it. The Final card (46vw) and controls card (44vw) are centred in the frame.
+- **Centre stage:** the big Banner is centred at the bottom (66.7vw wide, 6.8vh up); its lighter sizes stand on the score bug, in its column (18.2vw), as does the serve prompt for everyone but the server, so no plate covers the near player or the ball. On our own serve the prompt stands over our head. The Final card (46vw) and controls card (44vw) are centred in the frame.
 - **Corners:** the connection pill sits top-left and the watching pill and mute button top-right, at the edge inset (clamp(12px, 1.6vh, 28px)).
-- **Join:** the live arena stays sharp on the left. A navy scrim closes in from 46% to fully solid at 69%, and one column on the right holds the wordmark, form, controls glyphs and room line. Below a 5:4 aspect ratio the column centres on a 0.9 navy scrim.
+- **Top:** the rally count sits top-left over the score bug's column; the coaching line and notices sit top-centre.
+- **With the player:** the Heat and Dash meters follow the player's own ring, held inside the window. The bug and the legend thin out (0.3, 0.12) while the player is behind them in a rally.
+- **Join:** a title card. The live arena fills the frame; navy rises from its foot (solid to 24%, clear at 60%) behind the wordmark, then one row holds the nickname, PLAY and the controls glyphs, with the room line under it. Below a 5:4 aspect ratio the row stacks.
 - **Step-aside choreography:** while a Banner, the Final card or the join screen is up, the bug, the serve prompt, the name tags and the legend fade out (180ms). During the rally the legend drops to 0.55 opacity and the name tags hide.
 
 ## Elevation & Depth
@@ -230,19 +232,28 @@ Buttons are broadcast keys: navy plates with condensed caps, not pills.
 - **Error:** the message sits on the left of the meta line and the 0/16 counter on the right. The counter turns optic when full.
 
 ### Score Bug (signature)
-The comp-measured bottom-left plate. A header strip reads MEUSS PADEL CLUB in Semi Condensed 700 and shows a white TIEBREAK chip when it applies. Two team rows follow, each with a 4px team bar, a team dot, the name, the optic serve ball after the serving team's name, a raised-navy games cell and a white points cell. A changed value flashes its cell for 300ms without any scale change. For 2.5s after each point a score call strip with an optic top rule slides out under the bug.
+The comp-measured bottom-left plate. A header strip reads MEUSS PADEL CLUB in Semi Condensed 700 and shows a white TIEBREAK chip when it applies. Two team rows follow, each with a 4px team bar, a team dot, the name, the optic serve ball after the serving team's name, a raised-navy games cell and a white points cell. A changed value flashes its cell for 300ms without any scale change. For 2.5s after each point a score call strip with an optic top rule slides out under the bug. When the point can decide something the strip then reads MATCH POINT, GOLDEN POINT or BREAK POINT, ruled in the colour of the team it is for, through the rally. A Smash, a serve or a hot Shot stands its speed on top of the bug for 2s.
 
 ### Banner (signature)
-The between-points lower third: a tone rule over a navy title band (10.8vh) and a hairline over a sub band (6.8vh). It wipes in over 220ms and out over 180ms. The score bug steps aside while it is up.
+The between-points lower third, in three sizes so its weight follows the moment. **Big**: a tone rule over a navy title band (10.8vh) and a hairline over a sub band (6.8vh), for a game, a golden or match point, the set and a by-three; the score bug steps aside. **Tag**: the point's name (6.6vh) over the player's, for an ace, a Smash winner, a drop, a long rally. **Caption**: the same plate with a smaller title (4.6vh), for an ordinary point, a fault, a let. Both stand on the score bug, above the shot speed when it shows; their second line is raised navy, and the bug stays up. MATCH and RESET open over a serve set-up, so they alone sit at the top of the frame (4.6vh). All wipe in over 220ms and out over 180ms.
+
+### Player Meters
+A sliver of navy plate under the player's own ring: three Heat pips (white, all optic when the next ball is hot) and a Dash bar that refills left to right. No words: the coaching names them.
+
+### Coaching Line
+A top-centre plate with an optic rule: a glyph, one short instruction and SKIP TIPS. Its rule turns Timing green, with a tick, once the lesson is done. One at a time.
+
+### Toss Meter
+In the serve prompt while the toss is up: a white marker crosses a Timing green window.
 
 ### Final Card
-A white header strip (SET & MATCH, tracked 0.12em) with the winner's colour as its top rule. Then the winner line in team colour, the 13vh score, the winners' short names, a stats table with team dots, and a raised-navy footer with an optic rule that holds the REMATCH? vote.
+A white header strip (SET & MATCH, tracked 0.12em) with the winner's colour as its top rule. Then the winner line in team colour, the 13vh score, the winners' short names, a stats table with team dots where a thin two-colour bar shows who had more, two facts about the match, and a raised-navy footer with an optic rule that holds the REMATCH? vote.
 
 ### Name Tags
 Small navy plates floating at head height with a 2px team underline, label type, at most 16 characters with an ellipsis. They show between points only.
 
 ### Replay Tag
-A rojo plate with a white dot and REPLAY in 700 caps, top-right. Under it, for Players only, a darker key chip for skipping.
+A rojo plate with a white dot and REPLAY in 700 caps, top-right. Under it, for Players only, a darker key chip: ENTER TO SKIP, or SPACE TO SERVE when the next serve is ours. No serve prompt, meters or coaching show during a replay.
 
 ### Control Glyphs
 Keycaps and a mouse drawn as SVG strokes (1.4) in currentColor, with the button to press filled optic. They are used in the join legend, the controls card and the compact legend.

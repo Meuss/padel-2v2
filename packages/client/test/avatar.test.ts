@@ -1,21 +1,12 @@
 import * as THREE from "three";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { AvatarFactory, pickLocomotion, shirtName, type Locomotion, type ModelSource } from "../src/world/avatar.js";
+import { AvatarFactory, type ModelSource } from "../src/world/avatar.js";
+import { shirtName } from "../src/world/player/kit.js";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
-const CLIPS = [
-  "Idle_Loop",
-  "Jog_Fwd_Loop",
-  "Sprint_Loop",
-  "Drive",
-  "Smash",
-  "Dance_Loop",
-  "Jump_Start",
-];
-
-/** A tiny skinned rig shaped like the real export: a body, four heads, one clip per name. */
-function syntheticModel(): { scene: THREE.Object3D; animations: THREE.AnimationClip[]; main: THREE.Material } {
+/** A tiny skinned rig shaped like the real export: a body and four heads. */
+function syntheticModel(): { scene: THREE.Object3D; main: THREE.Material } {
   const hips = new THREE.Bone();
   hips.name = "DEF-hips";
   const spine = new THREE.Bone();
@@ -51,53 +42,13 @@ function syntheticModel(): { scene: THREE.Object3D; animations: THREE.AnimationC
     rig.add(head);
   }
 
-  const animations = CLIPS.map(
-    (name) =>
-      new THREE.AnimationClip(name, 1, [
-        new THREE.QuaternionKeyframeTrack("DEF-hips.quaternion", [0], [0, 0, 0, 1]),
-      ]),
-  );
-  return { scene: rig, animations, main };
+  return { scene: rig, main };
 }
-
-describe("pickLocomotion", () => {
-  it("stands still (upright, never crouched) below 0.35 m/s", () => {
-    expect(pickLocomotion(0, "idle")).toBe("idle");
-    expect(pickLocomotion(0.34, "idle")).toBe("idle");
-  });
-
-  it("jogs up to 4.2 m/s, then sprints", () => {
-    expect(pickLocomotion(0.45, "idle")).toBe("jog");
-    expect(pickLocomotion(4.19, "jog")).toBe("jog");
-    expect(pickLocomotion(4.3, "jog")).toBe("sprint");
-    expect(pickLocomotion(7, "idle")).toBe("sprint");
-  });
-
-  it("holds the current clip within 0.1 m/s of a threshold", () => {
-    expect(pickLocomotion(0.4, "idle")).toBe("idle");
-    expect(pickLocomotion(0.3, "jog")).toBe("jog");
-    expect(pickLocomotion(0.24, "jog")).toBe("idle");
-    expect(pickLocomotion(4.25, "jog")).toBe("jog");
-    expect(pickLocomotion(4.15, "sprint")).toBe("sprint");
-    expect(pickLocomotion(4.05, "sprint")).toBe("jog");
-  });
-
-  it("does not flip on every sample when the speed oscillates 0.30 ↔ 0.40", () => {
-    let loco: Locomotion = "idle";
-    let flips = 0;
-    for (let i = 0; i < 20; i++) {
-      const next = pickLocomotion(i % 2 === 0 ? 0.3 : 0.4, loco);
-      if (next !== loco) flips++;
-      loco = next;
-    }
-    expect(flips).toBe(0);
-  });
-});
 
 describe("Avatar speed estimate", () => {
   it("resets to 0 on a teleport over 2 m instead of reading it as a run", () => {
     const avatar = new AvatarFactory({ load: () => new Promise(() => {}) }).create("A1", "A");
-    const speed = () => (avatar as unknown as { speed: number }).speed;
+    const speed = () => Math.hypot(avatar.vx, avatar.vz);
     for (let i = 0; i <= 30; i++) avatar.setPose(0, 0, -5 + i * 0.05, 0, 1 / 60); // 3 m/s
     expect(speed()).toBeGreaterThan(2);
     avatar.setPose(0, 0, 5, 0, 1 / 60); // ends swap: ~8.5 m in one frame
@@ -107,36 +58,16 @@ describe("Avatar speed estimate", () => {
     avatar.dispose();
   });
 
-  it("blends an interrupted crossfade from the current weights, without a pop", async () => {
-    const avatar = new AvatarFactory({ load: () => Promise.resolve(syntheticModel()) }).create("A1", "A");
-    await flush();
-    const internals = avatar as unknown as { mixer: THREE.AnimationMixer; clips: Map<string, THREE.AnimationClip> };
-    const action = (name: string) => internals.mixer.existingAction(internals.clips.get(name)!)!;
-    const dt = 1 / 60;
-    let z = -5;
-    avatar.setPose(0, 0, z, 0, dt);
-    avatar.update(dt);
-    const idle = action("Idle_Loop");
-    expect(idle.getEffectiveWeight()).toBe(1);
-    const weights: number[] = [];
-    for (let i = 0; i < 2; i++) {
-      avatar.setPose(0, 0, (z += 0.05), 0, dt); // 3 m/s for two frames: start jogging
-      avatar.update(dt);
-      weights.push(idle.getEffectiveWeight());
+  it("reads a jump to the serve's spot, spread over a few frames, as no run at all; a dash still counts", () => {
+    const avatar = new AvatarFactory({ load: () => new Promise(() => {}) }).create("A1", "A");
+    const speed = () => Math.hypot(avatar.vx, avatar.vz);
+    avatar.setPose(0, 0, -3, 0, 1 / 60);
+    for (let i = 1; i <= 3; i++) {
+      avatar.setPose(0, 0, -3 - (i * 5) / 3, 0, 1 / 60);
+      expect(speed()).toBe(0);
     }
-    expect(action("Jog_Fwd_Loop").getEffectiveWeight()).toBeGreaterThan(0);
-    for (let i = 0; i < 40; i++) {
-      avatar.setPose(0, 0, z, 0, dt); // stop: back to idle before the jog has fully faded in
-      avatar.update(dt);
-      weights.push(idle.getEffectiveWeight());
-    }
-    const step = dt / 0.18 + 1e-4;
-    weights.reduce((prev, w) => {
-      expect(Math.abs(w - prev)).toBeLessThanOrEqual(step);
-      return w;
-    }, 1);
-    expect(weights.at(-1)).toBe(1);
-    expect(action("Jog_Fwd_Loop").isRunning()).toBe(false);
+    for (let i = 1; i <= 12; i++) avatar.setPose((i * 13) / 60, 0, -8, 0, 1 / 60);
+    expect(speed()).toBeGreaterThan(11);
     avatar.dispose();
   });
 });
@@ -152,8 +83,9 @@ describe("AvatarFactory", () => {
     parent.add(avatar.root);
     expect(() => {
       avatar.setPose(1, 0, -3, 0.5, 1 / 60);
-      avatar.swing("drive");
-      avatar.celebrate();
+      avatar.strike("drive", { x: 1.5, y: 1, z: -2.5 }, 0.1, { x: 0, z: 1 }, false);
+      avatar.react("roar");
+      avatar.setHeat(3);
       avatar.setName("Ana");
       avatar.update(1 / 60);
       avatar.update(0.5);
@@ -180,20 +112,21 @@ describe("AvatarFactory", () => {
     const kit = skinned[0]!.material as THREE.MeshStandardMaterial;
     expect(kit.name).toBe("M_Body");
     expect(kit).not.toBe(model.main);
-    expect(kit.customProgramCacheKey()).toBe("kit-B");
-    // The kit shader gets this head's skin tint.
+    // The kit shader gets this head's skin tint and the seat's own printed sheet.
     const shader = { uniforms: {}, fragmentShader: "#include <common>\n#include <map_fragment>", vertexShader: "" };
     kit.onBeforeCompile(shader as unknown as THREE.WebGLProgramParametersWithUniforms, {} as THREE.WebGLRenderer);
-    const tint = (shader.uniforms as { skinTint: { value: THREE.Color } }).skinTint.value;
+    const uniforms = shader.uniforms as { skinTint: { value: THREE.Color }; kitSheet: { value: THREE.Texture } };
+    const tint = uniforms.skinTint.value;
     expect([tint.r, tint.g, tint.b].map((c) => +c.toFixed(3))).toEqual([1, 0.4, 0.4]);
-    expect(shader.fragmentShader).toContain("kitHsv2rgb");
+    expect(uniforms.kitSheet.value.isTexture).toBe(true);
+    expect(shader.fragmentShader).toContain("kitCloth = dye.a");
 
     expect(() => {
       avatar.setPose(0, 0, 4, Math.PI, 1 / 60);
       avatar.setPose(0.1, 0, 4, Math.PI, 1 / 60);
-      avatar.swing("smash");
+      avatar.strike("smash", { x: 0, y: 2.6, z: 3.6 }, 0.1, { x: 0, z: -1 }, true);
       avatar.update(1 / 60);
-      avatar.celebrate();
+      avatar.react("fistPump");
       avatar.update(3);
     }).not.toThrow();
 

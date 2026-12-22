@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { bannerFor, NAME_TAG_MAX, nameTagText, scoreCall, servePrompt, teamLabel } from "../src/hud/copy.js";
+import type { MatchMsg } from "@padel/shared";
+import { bannerFor, NAME_TAG_MAX, nameTagText, pointCaption, scoreCall, servePrompt, speedCall, stakeOf, teamLabel } from "../src/hud/copy.js";
 
 describe("teamLabel", () => {
   it("names team A AZUL and team B ROJO", () => {
@@ -120,8 +121,9 @@ describe("servePrompt", () => {
   const serve = { phase: "serve" as const, awaitingServe: true, tossing: false, serverSlot: "A1" as const };
   const warmup = { phase: "warmup" as const, awaitingServe: false, tossing: false, serverSlot: null };
 
-  it("tells a player warming up alone with a seat open how to get a game", () => {
-    expect(servePrompt(warmup, "player", "A1", true)).toEqual({ text: "WARM-UP · PRESS B TO ADD A BOT" });
+  it("tells a player warming up alone that the Bots are coming, or how to call them once cleared", () => {
+    expect(servePrompt(warmup, "player", "A1", true)).toEqual({ text: "WARM-UP · THE BOTS ARE WALKING ON" });
+    expect(servePrompt(warmup, "player", "A1", true, true)).toEqual({ text: "WARM-UP · PRESS B TO ADD A BOT" });
   });
 
   it("says nothing in warm-up to a spectator, or when no seat is open", () => {
@@ -130,8 +132,8 @@ describe("servePrompt", () => {
   });
 
   it("gives the server the toss and strike instructions, and everyone else the server", () => {
-    expect(servePrompt(serve, "player", "A1", false)).toEqual({ text: "Press Space to toss" });
-    expect(servePrompt({ ...serve, tossing: true }, "player", "A1", false)).toEqual({ text: "Click to serve" });
+    expect(servePrompt(serve, "player", "A1", false)).toEqual({ text: "Toss the ball", key: "SPACE" });
+    expect(servePrompt({ ...serve, tossing: true }, "player", "A1", false)).toEqual({ text: "Click at the top", key: "LMB", meter: true });
     expect(servePrompt(serve, "player", "B1", false)).toEqual({ server: "A1" });
     expect(servePrompt(serve, "spectator", null, true)).toEqual({ server: "A1" });
   });
@@ -142,12 +144,78 @@ describe("servePrompt", () => {
   });
 });
 
+describe("pointCaption", () => {
+  const ctx = { hitter: "WAWRINKA", shots: 24 };
+
+  it("gives an ordinary point its team and why it ended", () => {
+    expect(pointCaption("B", null, "DOUBLE BOUNCE", ctx)).toEqual({ title: "POINT ROJO", sub: "DOUBLE BOUNCE", tone: "team", team: "B" });
+  });
+
+  it("gives a special point its name and the player's", () => {
+    expect(pointCaption("A", "ace", "NOT RETURNED", ctx)).toMatchObject({ title: "ACE", sub: "WAWRINKA" });
+    expect(pointCaption("A", "byThree", null, ctx)).toMatchObject({ title: "BY THREE", sub: "WAWRINKA" });
+    expect(pointCaption("A", "smash", null, ctx).title).toBe("SMASH WINNER");
+    expect(pointCaption("A", "drop", null, { hitter: null, shots: 5 })).toMatchObject({ title: "DROP SHOT", sub: null });
+  });
+
+  it("counts the Shots of a long rally instead of naming one player", () => {
+    expect(pointCaption("A", "longRally", null, ctx)).toMatchObject({ title: "LONG RALLY", sub: "24 SHOTS" });
+  });
+});
+
+describe("stakeOf", () => {
+  const at = (over: Partial<MatchMsg>) =>
+    ({ phase: "serve", serverSlot: "A1", pointA: "0", pointB: "0", gamesA: 0, gamesB: 0, tiebreak: false, ...over }) as MatchMsg;
+
+  it("is nothing for an ordinary point, a game point of the server's, the warm-up or a finished match", () => {
+    expect(stakeOf(null)).toBeNull();
+    expect(stakeOf(at({ pointA: "30", pointB: "30" }))).toBeNull();
+    expect(stakeOf(at({ pointA: "40", pointB: "15" }))).toBeNull();
+    expect(stakeOf(at({ phase: "over", gamesA: 5, pointA: "40" }))).toBeNull();
+    expect(stakeOf(at({ phase: "warmup" }))).toBeNull();
+  });
+
+  it("is a break point when the receivers are a point from the game", () => {
+    expect(stakeOf(at({ pointA: "15", pointB: "40" }))).toEqual({ kind: "break", text: "BREAK POINT", team: "B" });
+    expect(stakeOf(at({ serverSlot: "B2", pointA: "40", pointB: "30" }))?.team).toBe("A");
+  });
+
+  it("is a match point when the game would win the set by two", () => {
+    expect(stakeOf(at({ gamesA: 5, gamesB: 3, pointA: "40", pointB: "15" }))).toEqual({ kind: "match", text: "MATCH POINT", team: "A" });
+    expect(stakeOf(at({ gamesA: 5, gamesB: 5, pointA: "40" }))).toBeNull();
+    expect(stakeOf(at({ gamesA: 5, gamesB: 6, pointB: "40" }))).toMatchObject({ kind: "match", team: "B" });
+  });
+
+  it("is golden at 40–40, and golden for the match when one team would win it", () => {
+    expect(stakeOf(at({ pointA: "40", pointB: "40" }))).toEqual({ kind: "golden", text: "GOLDEN POINT", team: null });
+    expect(stakeOf(at({ gamesA: 5, gamesB: 4, pointA: "40", pointB: "40" }))).toEqual({ kind: "match", text: "GOLDEN MATCH POINT", team: "A" });
+  });
+
+  it("reads a tiebreak in points, two clear", () => {
+    const tb = { tiebreak: true, gamesA: 6, gamesB: 6 };
+    expect(stakeOf(at({ ...tb, pointA: "6", pointB: "5" }))).toMatchObject({ kind: "match", team: "A" });
+    expect(stakeOf(at({ ...tb, pointA: "6", pointB: "6" }))).toBeNull();
+    expect(stakeOf(at({ ...tb, pointA: "40", pointB: "3" }))?.kind).toBe("match");
+  });
+});
+
+describe("speedCall", () => {
+  it("shows Smashes, serves and hot Shots in km/h, and nothing else", () => {
+    expect(speedCall({ kind: "smash", speed: 32.8, hot: false })).toEqual({ label: "SMASH", kmh: 118 });
+    expect(speedCall({ kind: "serve", speed: 15, hot: false })).toEqual({ label: "SERVE", kmh: 54 });
+    expect(speedCall({ kind: "drive", speed: 20, hot: true })).toEqual({ label: "HOT DRIVE", kmh: 72 });
+    expect(speedCall({ kind: "drive", speed: 20, hot: false })).toBeNull();
+    expect(speedCall({ kind: "smash" })).toBeNull();
+  });
+});
+
 describe("nameTagText", () => {
   it("shows a Bot's surname, uppercased", () => {
     expect(nameTagText("Bot Stan Wawrinka", true)).toBe("WAWRINKA");
     expect(nameTagText("Bot Mr Bean", true)).toBe("BEAN");
     expect(nameTagText("Bot Monsieur Léman", true)).toBe("LÉMAN");
     expect(nameTagText("Bot Heidi", true)).toBe("HEIDI");
+    expect(nameTagText("Bot Fribourg-Gottéron", true)).toBe("GOTTÉRON");
   });
 
   it("shows a person's nickname as typed", () => {
@@ -156,8 +224,8 @@ describe("nameTagText", () => {
   });
 
   it("cuts a long name with an ellipsis, at NAME_TAG_MAX characters", () => {
-    expect(nameTagText("Bot Fribourg-Gottéron", true)).toBe("FRIBOURG-GO…");
-    expect(nameTagText("Bot Fribourg-Gottéron", true)).toHaveLength(NAME_TAG_MAX);
+    expect(nameTagText("Bot Rosti Kartoffelpuffer", true)).toBe("KARTOFFELPU…");
+    expect(nameTagText("Bot Rosti Kartoffelpuffer", true)).toHaveLength(NAME_TAG_MAX);
     expect(nameTagText("Supercalifragilistic", false)).toBe("Supercalifr…");
     expect(nameTagText("Twelve chars", false)).toBe("Twelve chars");
   });

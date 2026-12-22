@@ -1,22 +1,26 @@
 // Builds packages/client/public/models/player.glb: Microsoft Rocketbox avatars (MIT) skinned
-// onto the Quaternius Universal Animation Library rig (CC0), so the UAL clips drive them unchanged.
+// onto the Quaternius Universal Animation Library rig (CC0). The file holds one body in a plain
+// kit and one head per seat; the client dresses it and moves it (no animation clips).
 //
 // Usage:
-//   node scripts/build-player-model.mjs <ual.glb> <output.glb> <body-avatar-dir> [<head-avatar-dir>...]
+//   node scripts/build-player-model.mjs <ual.glb> <output.glb> <body-avatar-dir> <head-avatar-dir>...
 //
 // <ual.glb>          `Godot/AnimationLibrary_Godot_Standard.glb` from the UAL [Standard] zip.
 // <*-avatar-dir>     One Rocketbox avatar: `<Name>.fbx` (the `Export/` file, not `_facial`) next to
-//                    its `Textures/*.tga`. The body comes from the first; the output holds one head
-//                    per avatar dir (`Head_0` is the body avatar's own), for the client to pick from.
-//                    Body dir: `*_body_color`, `*_body_normal`, `*_head_color`, `*_head_normal`.
+//                    its `Textures/*.tga`. The body comes from the first; `Head_0`, `Head_1`…
+//                    come from the others, in order.
+//                    Body dir: `*_body_color`, `*_body_normal`.
 //                    Head dirs: `*_head_color`, `*_head_normal`, and `*_opacity_color` if it has hair cards.
 //
 // How: the UAL skeleton is fitted to the avatar. Every UAL bone is moved onto the matching
 // Rocketbox (3ds Max Biped) joint and swung so it points at the same child joint; the meshes
 // are then bound to that fitted skeleton in their own A-pose, with each Biped weight moved to
-// the matching UAL bone. The clips keep only rotations (plus the root and hips translation,
-// scaled to the new hip height), so the avatar's own bone lengths hold. Rocketbox adults share
-// one skeleton, so any adult male head sits on the body's neck.
+// the matching UAL bone. Rocketbox adults share one skeleton, so any adult male head sits on
+// the body's neck.
+//
+// The body (Sports_Male_02) wears a football kit. Its shirt, shorts and socks are painted flat
+// here, and the high socks cut down to crew socks, so that the client can print each player's
+// own kit over them (see KIT_UV in `src/world/player/kit.ts`: both must agree on the layout).
 //
 // Each head node carries `extras.skinTint`: its face's skin colour over the body avatar's own
 // face (linear RGB), so the client can tint arms and legs to match.
@@ -26,7 +30,7 @@ import { NodeIO } from '@gltf-transform/core';
 import { ALL_EXTENSIONS } from '@gltf-transform/extensions';
 import { dedup, prune, quantize, weld } from '@gltf-transform/functions';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -40,26 +44,14 @@ const threeDir = new URL('../packages/client/node_modules/three/', import.meta.u
 const THREE = await import(new URL('build/three.module.js', threeDir).href);
 const { FBXLoader } = await import(new URL('examples/jsm/loaders/FBXLoader.js', threeDir).href);
 const { GLTFLoader } = await import(new URL('examples/jsm/loaders/GLTFLoader.js', threeDir).href);
-const { BVHLoader } = await import(new URL('examples/jsm/loaders/BVHLoader.js', threeDir).href);
 
-const KEEP = ['Idle_Loop', 'Jog_Fwd_Loop', 'Sprint_Loop', 'Dance_Loop', 'Jump_Start'];
 const TEXTURE_PX = 1024;
 const HAIR_TEXTURE_PX = 512;
 const NORMAL_TEXTURE_PX = 512;
 
-const args = process.argv.slice(2);
-const flag = (name) => {
-  const i = args.indexOf(name);
-  if (i < 0) return null;
-  const [, value] = args.splice(i, 2);
-  return value;
-};
-const strokeFiles = { Drive: flag('--drive'), Smash: flag('--smash') };
-const [ualPath, output, rbDir, ...headDirs] = args;
-if (!ualPath || !output || !rbDir || !strokeFiles.Drive || !strokeFiles.Smash) {
-  console.error(
-    'Usage: node scripts/build-player-model.mjs --drive <forehand.bvh> --smash <smash.bvh> <ual.glb> <output.glb> <body-avatar-dir> [<head-avatar-dir>...]',
-  );
+const [ualPath, output, rbDir, ...headDirs] = process.argv.slice(2);
+if (!ualPath || !output || !rbDir || !headDirs.length) {
+  console.error('Usage: node scripts/build-player-model.mjs <ual.glb> <output.glb> <body-avatar-dir> <head-avatar-dir>...');
   process.exit(1);
 }
 
@@ -211,8 +203,7 @@ const tgaPath = (dir, suffix) => {
   const f = readdirSync(dir).find((n) => n.endsWith(`${suffix}.tga`));
   return f ? join(dir, f) : null;
 };
-const texture = (dir, suffix, px, format) => {
-  const src = tgaPath(dir, suffix);
+const texture = (dir, suffix, px, format, src = tgaPath(dir, suffix)) => {
   if (!src) throw new Error(`No *${suffix}.tga in ${dir}`);
   const out = join(tmp, `${dir.split('/').pop()}-${suffix}.${format === 'png' ? 'png' : 'jpg'}`);
   const opts = format === 'png' ? ['-s', 'format', 'png'] : ['-s', 'format', 'jpeg', '-s', 'formatOptions', '82'];
@@ -223,6 +214,65 @@ const texture = (dir, suffix, px, format) => {
     .setImage(readFileSync(out))
     .setURI(out.split('/').pop());
 };
+
+/**
+ * Paint areas of an uncompressed 24/32-bit TGA and save the result as `name`. `paint` gets
+ * `area(x0, y0, x1, y1, pixel)`, which calls `pixel(x, y)` over an area given in fractions of the
+ * texture from its top left, and over its mirror image (the body's sheet is mirrored); `at(x, y)`
+ * is a pixel's offset in the buffer `b` (blue, green, red).
+ */
+function repaint(file, name, paint) {
+  const b = Buffer.from(readFileSync(file));
+  const bpp = b[16] / 8;
+  const w = b.readUInt16LE(12);
+  const h = b.readUInt16LE(14);
+  const topDown = (b[17] & 0x20) !== 0;
+  if (b[2] !== 2) throw new Error(`${file}: only uncompressed TGA is supported`);
+  const at = (x, y) => 18 + b[0] + ((topDown ? y : h - 1 - y) * w + x) * bpp;
+  const area = (x0, y0, x1, y1, pixel) => {
+    for (const [a, z] of [[x0, x1], [1 - x1, 1 - x0]]) {
+      for (let y = Math.round(y0 * h); y < Math.round(y1 * h); y++) {
+        for (let x = Math.round(a * w); x < Math.round(z * w); x++) pixel(x, y);
+      }
+    }
+  };
+  paint({ b, h, at, area });
+  const out = join(tmp, name);
+  writeFileSync(out, b);
+  return out;
+}
+
+/** The football sock on the sheet, and where it is cut down to a crew sock. */
+const SOCK = { x: 0.2615, top: 0.28, cut: 0.47, bottom: 0.572 };
+
+/**
+ * The body texture with a plain kit: fabric painted near white (the client prints over it), and
+ * the football socks cut down to crew socks, the bared calf taking the skin just above them.
+ */
+const plainKit = (file) =>
+  repaint(file, 'body-plain.tga', ({ b, h, at, area }) => {
+    const FABRIC = 236;
+    const KNEE = { from: 0.225, to: 0.268 };
+    const flat = (x, y) => b.fill(FABRIC, at(x, y), at(x, y) + 3);
+    area(0, 0, 0.345, 0.206, flat); // shorts
+    area(0.2875, 0, 0.5, 0.3, flat); // their inside, and the shirt's back
+    area(0.2615, 0.3, 0.5, 0.625, flat); // sleeve and shoulder
+    area(0.328, 0.6, 0.5, 0.845, flat); // the shirt's front
+    area(0, SOCK.cut, SOCK.x, SOCK.bottom, flat);
+    // Skin over the upper sock: the knee's rows, folded back and forth down the calf.
+    area(0, SOCK.top, SOCK.x, SOCK.cut, (x, y) => {
+      const span = (KNEE.to - KNEE.from) * h;
+      const d = (y - SOCK.top * h) % (2 * span);
+      const from = Math.round(KNEE.to * h - (d < span ? d : 2 * span - d));
+      b.copy(b, at(x, y), at(x, from), at(x, from) + 3);
+    });
+  });
+
+/** The body normals without the folds of the upper sock, now bare calf. */
+const plainNormals = (file) =>
+  repaint(file, 'body-normal.tga', ({ b, at, area }) => {
+    area(0, SOCK.top - 0.01, SOCK.x, SOCK.cut, (x, y) => b.set([255, 128, 128], at(x, y)));
+  });
 
 /** Mean linear colour of the skin-like pixels in an uncompressed 24/32-bit TGA. */
 function skinColour(file) {
@@ -253,10 +303,41 @@ function skinColour(file) {
   return sum.map((s) => s / Math.max(1, n));
 }
 // Faces read warmer and darker than limbs in the same avatar's textures, so each head's tint is
-// relative to the body avatar's own face: Head_0 gets exactly 1.
+// relative to the body avatar's own face.
 const ownFace = skinColour(tgaPath(rbDir, '_head_color'));
 
 // ── Meshes ──────────────────────────────────────────────────────────────────
+/**
+ * Turn the football kit's shapes into padel ones, in place: boots lose their studs (nothing
+ * reaches below the sole), and the lip of the long sock, now painted as skin, sinks into the
+ * calf, lit as one round surface with it.
+ */
+function tidyBody(pos, nrm, uv) {
+  const SOLE = 0.007;
+  const LIP = { from: 0.28, edge: 0.3335, to: 0.34, sink: 0.006, drop: 0.012 };
+  const lip = [];
+  for (let i = 0; i < pos.length / 3; i++) {
+    const y = pos[i * 3 + 1];
+    if (y < SOLE) pos[i * 3 + 1] = SOLE;
+    const [u, v] = [uv[i * 2], uv[i * 2 + 1]];
+    if (Math.min(u, 1 - u) < SOCK.x && v > LIP.from && v < LIP.to && y > 0.4 && y < 0.47) lip.push(i);
+  }
+  for (const side of [1, -1]) {
+    const ring = lip.filter((i) => pos[i * 3] * side > 0);
+    const mean = (k) => ring.reduce((s, i) => s + pos[i * 3 + k], 0) / ring.length;
+    const [cx, cz] = [mean(0), mean(2)];
+    for (const i of ring) {
+      const [dx, dz] = [pos[i * 3] - cx, pos[i * 3 + 2] - cz];
+      const r = Math.hypot(dx, dz) || 1;
+      nrm.set([dx / r, 0, dz / r], i * 3);
+      if (uv[i * 2 + 1] < LIP.edge) continue;
+      pos[i * 3] -= (dx / r) * LIP.sink;
+      pos[i * 3 + 1] -= LIP.drop;
+      pos[i * 3 + 2] -= (dz / r) * LIP.sink;
+    }
+  }
+}
+
 /** Attributes for the given vertex indices of an avatar's mesh, in metres, bound to the UAL joints. */
 function attributes(avatar, verts) {
   const { mesh } = avatar;
@@ -290,6 +371,7 @@ function attributes(avatar, verts) {
       wgt[i * 4 + k] = w / total;
     });
   });
+  if (avatar === body) tidyBody(pos, nrm, uv);
   const accessor = (type, array) => doc.createAccessor().setType(type).setArray(array).setBuffer(buffer);
   return {
     POSITION: accessor('VEC3', pos),
@@ -324,82 +406,29 @@ const skinnedNode = (name, mesh) => {
   rig.addChild(node);
   return node;
 };
-/**
- * A borrowed head's texture paints its own avatar's shirt collar at the base of the neck, which
- * shows inside the body's neckline. Give every vertex below NECK_SKIN_Y the UV of the nearest
- * vertex (around the neck) in the band just above it, so the collar becomes stretched neck skin.
- */
-const NECK_SKIN_Y = 1.52;
-const NECK_BAND = 0.015;
-function skinTheNeck(attrs) {
-  const pos = attrs.POSITION.getArray();
-  const uv = attrs.TEXCOORD_0.getArray();
-  const band = [];
-  for (let i = 0; i < pos.length / 3; i++) {
-    const y = pos[i * 3 + 1];
-    if (y >= NECK_SKIN_Y && y < NECK_SKIN_Y + NECK_BAND) band.push(i);
-  }
-  if (!band.length) return;
-  for (let i = 0; i < pos.length / 3; i++) {
-    if (pos[i * 3 + 1] >= NECK_SKIN_Y) continue;
-    let best = band[0];
-    let bestD = Infinity;
-    for (const j of band) {
-      const d = (pos[i * 3] - pos[j * 3]) ** 2 + (pos[i * 3 + 2] - pos[j * 3 + 2]) ** 2;
-      if (d < bestD) {
-        bestD = d;
-        best = j;
-      }
-    }
-    uv[i * 2] = uv[best * 2];
-    uv[i * 2 + 1] = uv[best * 2 + 1];
-  }
-  attrs.TEXCOORD_0.setArray(uv);
-}
-
-/**
- * The body avatar's upper-chest skin inside the tank top's neckline belongs to its head mesh.
- * Heads borrowed from crew-neck avatars stop higher, so each one also gets this patch.
- */
-const CHEST_PATCH_TOP_Y = 1.53;
-function chestPatch(avatar) {
-  const { mesh } = avatar;
-  const v = new THREE.Vector3();
-  const all = vertsOf(avatar, /head/i);
-  const out = [];
-  for (let t = 0; t < all.length; t += 3) {
-    const tri = all.slice(t, t + 3);
-    const high = Math.max(...tri.map((i) => mesh.getVertexPosition(i, v).applyMatrix4(mesh.matrixWorld).y * CM));
-    if (high < CHEST_PATCH_TOP_Y) out.push(...tri);
-  }
-  return out;
-}
-
-const addPrim = (mesh, avatar, re, material, fix, only) => {
-  const verts = only ?? vertsOf(avatar, re);
+const addPrim = (mesh, avatar, re, material) => {
+  const verts = vertsOf(avatar, re);
   if (!verts.length) return;
   const prim = doc
     .createPrimitive()
     .setMaterial(material)
     .setIndices(doc.createAccessor().setType('SCALAR').setArray(new Uint32Array(verts.length).map((_, i) => i)).setBuffer(buffer));
-  const attrs = attributes(avatar, verts);
-  fix?.(attrs);
-  for (const [k, a] of Object.entries(attrs)) prim.setAttribute(k, a);
+  for (const [k, a] of Object.entries(attributes(avatar, verts))) prim.setAttribute(k, a);
   mesh.addPrimitive(prim);
 };
 
 const bodyMat = doc
   .createMaterial('M_Body')
-  .setBaseColorTexture(texture(rbDir, '_body_color', TEXTURE_PX))
-  .setNormalTexture(texture(rbDir, '_body_normal', NORMAL_TEXTURE_PX))
+  .setBaseColorTexture(texture(rbDir, '_body_color', TEXTURE_PX, 'jpeg', plainKit(tgaPath(rbDir, '_body_color'))))
+  .setNormalTexture(texture(rbDir, '_body_normal', TEXTURE_PX, 'jpeg', plainNormals(tgaPath(rbDir, '_body_normal'))))
   .setRoughnessFactor(0.78)
   .setMetallicFactor(0);
 const bodyMesh = doc.createMesh('Body');
 addPrim(bodyMesh, body, /body/i, bodyMat);
 skinnedNode('Body', bodyMesh);
 
-[rbDir, ...headDirs].forEach((dir, i) => {
-  const avatar = dir === rbDir ? body : loadAvatar(dir);
+headDirs.forEach((dir, i) => {
+  const avatar = loadAvatar(dir);
   const headMat = doc
     .createMaterial(`M_Head_${i}`)
     .setBaseColorTexture(texture(dir, '_head_color', TEXTURE_PX))
@@ -407,7 +436,7 @@ skinnedNode('Body', bodyMesh);
     .setRoughnessFactor(0.62)
     .setMetallicFactor(0);
   const mesh = doc.createMesh(`Head_${i}`);
-  addPrim(mesh, avatar, /head/i, headMat, i > 0 ? skinTheNeck : undefined);
+  addPrim(mesh, avatar, /head/i, headMat);
   if (tgaPath(dir, '_opacity_color')) {
     const hairMat = doc
       .createMaterial(`M_Hair_${i}`)
@@ -421,172 +450,16 @@ skinnedNode('Body', bodyMesh);
   }
   const face = skinColour(tgaPath(dir, '_head_color'));
   const tint = face.map((c, k) => +Math.min(2.5, Math.max(0.2, c / ownFace[k])).toFixed(3));
-  if (i > 0) {
-    // The patch keeps the body avatar's head texture, tinted to this face by vertex colour.
-    const tinted = (attrs) => {
-      const n = attrs.POSITION.getCount();
-      const col = new Float32Array(n * 3);
-      for (let k = 0; k < n; k++) col.set(tint, k * 3);
-      attrs.COLOR_0 = doc.createAccessor().setType('VEC3').setArray(col).setBuffer(buffer);
-    };
-    addPrim(mesh, body, /head/i, root.listMaterials().find((m) => m.getName() === 'M_Head_0'), tinted, chestPatch(body));
-  }
   skinnedNode(`Head_${i}`, mesh).setExtras({ skinTint: tint });
   console.log(`Head_${i}: ${dir.split('/').pop()} skinTint ${tint.join(', ')}`);
 });
 
-// Clips: keep KEEP; drop scale tracks and every translation track but root and hips.
-const hipsScale = rbJoint('Pelvis').y / restPos.get('DEF-hips').y;
+// The client poses the skeleton itself: no clips.
 for (const anim of root.listAnimations()) {
-  if (!KEEP.includes(anim.getName())) {
-    for (const c of anim.listChannels()) c.dispose();
-    for (const s of anim.listSamplers()) s.dispose();
-    anim.dispose();
-    continue;
-  }
-  for (const c of anim.listChannels()) {
-    const target = c.getTargetNode()?.getName();
-    const path = c.getTargetPath();
-    const keep = path === 'rotation' || (path === 'translation' && (target === 'root' || target === 'DEF-hips'));
-    if (!keep) {
-      c.getSampler().dispose();
-      c.dispose();
-      continue;
-    }
-    if (path === 'translation' && target === 'DEF-hips') {
-      const out = c.getSampler().getOutput().clone();
-      out.setArray(out.getArray().map((x) => x * hipsScale));
-      c.getSampler().setOutput(out);
-    }
-  }
+  for (const c of anim.listChannels()) c.dispose();
+  for (const smp of anim.listSamplers()) smp.dispose();
+  anim.dispose();
 }
-
-// ── Strokes (Tennis-MoCap, CC BY-SA 3.0) ────────────────────────────────────
-// Each BVH holds a series of the same stroke by one right-handed player. The clip is cut around
-// the fastest right-wrist moment (ball contact): the swing plays from the shot event, so it
-// starts just before contact. Only the upper body is written; the legs keep their locomotion.
-const STROKE_BEFORE_S = 0.15;
-const STROKE_AFTER_S = 0.45;
-const STROKE_FPS = 30;
-/**
- * UAL bone ← mocap joint. Spine bones blend from the hips to the chest. The neck and head are
- * left to locomotion: the capture's head tilts hard to the side, which reads as a stumble.
- */
-const STROKE_MAP = {
-  'DEF-spine.001': ['Hips', 'Chest', 1 / 3],
-  'DEF-spine.002': ['Hips', 'Chest', 2 / 3],
-  'DEF-spine.003': ['Chest'],
-};
-for (const [s, side] of [['L', 'Left'], ['R', 'Right']]) {
-  STROKE_MAP[`DEF-shoulder.${s}`] = [`${side}Collar`];
-  STROKE_MAP[`DEF-upper_arm.${s}`] = [`${side}Shoulder`];
-  STROKE_MAP[`DEF-forearm.${s}`] = [`${side}Elbow`];
-  STROKE_MAP[`DEF-hand.${s}`] = [`${side}Wrist`];
-}
-
-/**
- * How each stroke finds its contact and the net direction. A forehand's contact is its fastest
- * wrist and the player faces the net between strokes (median hips yaw). A smash is played
- * side-on and its fastest wrist is on the way down, so contact is the highest wrist near
- * that peak, and the net is where the chest faces at contact.
- */
-const STROKE_STYLE = { Drive: { contact: 'fastest', facing: 'median-hips' }, Smash: { contact: 'highest', facing: 'chest' } };
-
-function strokeClip(name, file) {
-  const style = STROKE_STYLE[name];
-  const { skeleton, clip } = new BVHLoader().parse(readFileSync(file, 'utf8'));
-  const holder = new THREE.Object3D();
-  holder.add(skeleton.bones[0]);
-  const mixer = new THREE.AnimationMixer(holder);
-  mixer.clipAction(clip).play();
-  const joint = (n) => skeleton.bones.find((b) => b.name === n);
-  const pose = (t) => {
-    mixer.setTime(t);
-    holder.updateMatrixWorld(true);
-  };
-  // Contact: the fastest right wrist. Facing: the median hips yaw over the take (the player
-  // faces the net between strokes); it becomes the avatar's forward (+Z).
-  const wrist = joint('RightWrist');
-  const hips = joint('Hips');
-  const dt = 0.01;
-  let best = 0;
-  let bestT = 0;
-  const yaws = [];
-  const prev = new THREE.Vector3();
-  const cur = new THREE.Vector3();
-  for (let t = 0; t < clip.duration; t += dt) {
-    pose(t);
-    wrist.getWorldPosition(cur);
-    const speed = t > 0 ? cur.distanceTo(prev) / dt : 0;
-    const edge = t > STROKE_BEFORE_S && t < clip.duration - STROKE_AFTER_S;
-    if (edge && speed > best) {
-      best = speed;
-      bestT = t;
-    }
-    prev.copy(cur);
-    const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(hips.getWorldQuaternion(new THREE.Quaternion()));
-    yaws.push(Math.atan2(fwd.x, fwd.z));
-  }
-  const yawOf = (bone) => {
-    const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(bone.getWorldQuaternion(new THREE.Quaternion()));
-    return Math.atan2(fwd.x, fwd.z);
-  };
-  if (style.contact === 'highest') {
-    let top = -Infinity;
-    const peak = bestT;
-    for (let t = peak - 0.25; t <= peak + 0.05; t += dt) {
-      pose(t);
-      const y = wrist.getWorldPosition(cur).y;
-      if (y > top) {
-        top = y;
-        bestT = t;
-      }
-    }
-  }
-  yaws.sort((a, b) => a - b);
-  let facingYaw = yaws[yaws.length >> 1];
-  if (style.facing === 'chest') {
-    pose(bestT);
-    facingYaw = yawOf(joint('Chest'));
-  }
-  const facing = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), facingYaw);
-  const unface = facing.clone().invert();
-
-  const frames = Math.round((STROKE_BEFORE_S + STROKE_AFTER_S) * STROKE_FPS) + 1;
-  const times = new Float32Array(frames);
-  const out = Object.fromEntries(Object.keys(STROKE_MAP).map((b) => [b, new Float32Array(frames * 4)]));
-  const world = (n) => unface.clone().multiply(joint(n).getWorldQuaternion(new THREE.Quaternion()));
-  for (let f = 0; f < frames; f++) {
-    times[f] = f / STROKE_FPS;
-    pose(bestT - STROKE_BEFORE_S + times[f]);
-    // Target world = mocap world delta (its rest is all identity, a T-pose facing +Z like
-    // the UAL rest) applied to the UAL rest; locals follow from the parent's target world.
-    const targetWorld = new Map();
-    for (const [bone, [a, b, k]] of Object.entries(STROKE_MAP)) {
-      const delta = b ? world(a).slerp(world(b), k) : world(a);
-      targetWorld.set(bone, delta.multiply(restRot.get(bone)));
-    }
-    for (const bone of Object.keys(STROKE_MAP)) {
-      const parent = Object.keys(FIT).find((n) => san(n) === ualBone(bone).parent.name);
-      const parentWorld = targetWorld.get(parent) ?? restRot.get(parent);
-      const local = parentWorld.clone().invert().multiply(targetWorld.get(bone));
-      local.toArray(out[bone], f * 4);
-    }
-  }
-  const anim = doc.createAnimation(name);
-  const input = doc.createAccessor().setType('SCALAR').setArray(times).setBuffer(buffer);
-  for (const [bone, values] of Object.entries(out)) {
-    const node = root.listNodes().find((nd) => nd.getName() === bone);
-    const sampler = doc
-      .createAnimationSampler()
-      .setInput(input)
-      .setOutput(doc.createAccessor().setType('VEC4').setArray(values).setBuffer(buffer))
-      .setInterpolation('LINEAR');
-    anim.addSampler(sampler).addChannel(doc.createAnimationChannel().setTargetNode(node).setTargetPath('rotation').setSampler(sampler));
-  }
-  console.log(`${name}: ${file.split('/').pop()} contact at ${bestT.toFixed(2)} s (${(best / 100).toFixed(1)} m/s)`);
-}
-for (const [name, file] of Object.entries(strokeFiles)) strokeClip(name, file);
 
 await doc.transform(weld(), dedup(), prune(), quantize());
 await io.write(output, doc);
@@ -594,5 +467,4 @@ await io.write(output, doc);
 let triangles = 0;
 for (const m of root.listMeshes()) for (const p of m.listPrimitives()) triangles += p.getIndices().getCount() / 3;
 console.log(`bytes: ${statSync(output).size}`);
-console.log(`clips: ${root.listAnimations().map((a) => a.getName()).join(', ')}`);
-console.log(`triangles: ${triangles}, hips scale: ${hipsScale.toFixed(3)}`);
+console.log(`triangles: ${triangles}`);

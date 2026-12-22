@@ -36,7 +36,7 @@ describe("bugModel", () => {
   });
 
   it("treats no match yet like the warm-up", () => {
-    expect(bugModel(null, null)).toEqual({ header: "MEUSS PADEL CLUB", tiebreak: false, rows: null, call: null, rally: false });
+    expect(bugModel(null, null)).toEqual({ header: "MEUSS PADEL CLUB", tiebreak: false, rows: null, call: null, stake: null, rally: false });
   });
 
   it("lays out AZUL then ROJO with games and point labels", () => {
@@ -113,6 +113,12 @@ describe("bugModel", () => {
     const prev = msg({ phase: "rally", serverSlot: "B1", pointA: "0", pointB: "15" });
     const next = msg({ phase: "between", serverSlot: "B1", pointA: "15", pointB: "15", eventKind: "point", eventTeam: "A" });
     expect(bugModel(next, prev).call).toBe("FIFTEEN ALL");
+  });
+
+  it("carries what hangs on the point through the serve and the rally", () => {
+    const at = { pointA: "15", pointB: "40", serverSlot: "A1" } as const;
+    expect(bugModel(msg({ ...at, phase: "serve" }), null).stake?.text).toBe("BREAK POINT");
+    expect(bugModel(msg({ ...at, phase: "rally" }), null).stake?.text).toBe("BREAK POINT");
   });
 
   it("flags the rally so the call strip hides", () => {

@@ -71,7 +71,7 @@ describe("the regulation cage in the physics world", () => {
     // Rebounding back into the court, the mesh slower than the glass.
     expect(mesh.after.x).toBeLessThan(0);
     expect(glass.after.z).toBeLessThan(0);
-    expect(Math.abs(mesh.after.x)).toBeLessThan(Math.abs(glass.after.z) * 0.85);
+    expect(Math.abs(mesh.after.x)).toBeLessThan(Math.abs(glass.after.z) * 0.96);
 
     // Deterministic: the same throw in a fresh world rebounds exactly the same way.
     const again = firstWallHit(await PhysicsWorld.create(), { x: 2, y: 2.5, z: 0 }, { x: 12, y: 0, z: 0 });

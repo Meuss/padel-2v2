@@ -30,11 +30,6 @@ export function isPlaying(s: DirectorState, nowMs: number): s is Extract<Directo
   return s.mode === "replay" && nowMs >= s.startedAtMs;
 }
 
-/** The recording's server time to show at local time `nowMs`. */
-export function clipTime(s: Extract<DirectorState, { mode: "replay" }>, nowMs: number): number {
-  return s.fromMs + (nowMs - s.startedAtMs) * REPLAY_SPEED;
-}
-
 export function nextState(s: DirectorState, ev: DirectorEvent, nowMs: number): DirectorState {
   switch (ev.t) {
     case "pointEnd": {

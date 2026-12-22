@@ -3,7 +3,7 @@
  * a `t` discriminator. Both sides import these types so the format cannot drift.
  */
 
-import type { ServiceBox, ShotKind, Timing } from "./shots.js";
+import type { RequestedShot, ServiceBox, ShotKind, Timing } from "./shots.js";
 
 export type Vec2 = { x: number; z: number };
 export type Vec3 = { x: number; y: number; z: number };
@@ -22,6 +22,8 @@ export interface JoinMsg {
   t: "join";
   version: number;
   name?: string;
+  /** Only watch: do not claim a Seat (the shoot tool's spectator page). */
+  watch?: boolean;
 }
 
 /**
@@ -38,7 +40,10 @@ export interface InputMsg {
   ts: number; // client clock (ms) for diagnostics
   move: Vec2; // x = strafe, z = forward (player frame), components in [-1, 1]
   aim: Vec2; // normalized aim direction on the ground plane (world space)
-  shot: "drive" | "lob" | null; // the shot requested on this tick (left click = Drive, right click = Lob)
+  /** World ground point under the pointer: where the player wants the ball to land. */
+  target: Vec2;
+  shot: RequestedShot | null; // the shot requested on this tick (left click = Drive, right click = Lob, Q = Drop)
+  dash: boolean; // true on the tick Shift is pressed: a short burst along `move`
   view: number; // server time (ms) of the snapshot state the client is rendering
   serve: boolean; // true on the tick Space is pressed: starts the serve toss
 }
@@ -51,6 +56,15 @@ export interface AddBotMsg {
 /** Remove all AI bots. */
 export interface ClearBotsMsg {
   t: "clearbots";
+}
+
+export const BOT_LEVELS = ["rookie", "club", "pro"] as const;
+export type BotLevel = (typeof BOT_LEVELS)[number];
+
+/** Set how well the Bots play. Only a seated human may ask; applies to every Bot at once. */
+export interface BotLevelMsg {
+  t: "botlevel";
+  level: BotLevel;
 }
 
 /** Sent on real user interaction (throttled) so the server can detect idleness. */
@@ -89,6 +103,7 @@ export type ClientMessage =
   | InputMsg
   | AddBotMsg
   | ClearBotsMsg
+  | BotLevelMsg
   | ActivityMsg
   | VoteResetMsg
   | VoteDeclineMsg
@@ -121,6 +136,8 @@ export interface WelcomeMsg {
   court: CourtConfig;
   tickRate: number;
   snapshotRate: number;
+  /** A spectator who came to play: a Bot's Seat is theirs once the point under way ends (another Welcome says so). */
+  seatPending?: boolean;
 }
 
 export interface PlayerInfo {
@@ -138,6 +155,7 @@ export interface RosterMsg {
   spectatorCount: number;
   /** True when a Spectator could Take seat: a Seat is free or held by a Bot. */
   seatOpen: boolean;
+  botLevel: BotLevel;
 }
 
 /** Per-player dynamic state in a snapshot. */
@@ -146,6 +164,14 @@ export interface PlayerState {
   pos: Vec3;
   /** Facing/aim yaw in radians, for orienting the avatar + racket. */
   yaw: number;
+  /** Ground velocity (m/s, world axes). */
+  vel: Vec2;
+  /** Seconds left in the current dash; 0 when not dashing. */
+  dash: number;
+  /** Seconds until the next dash is ready; 0 = ready. */
+  dashCd: number;
+  /** Heat: consecutive perfect Timings, 0 to HEAT.max. At max, the next Drive or Smash is hot. */
+  heat: number;
   /** Seq of the last input the server applied for this player (humans only). */
   ack?: number;
 }
@@ -156,6 +182,8 @@ export interface ShotEvent {
   kind: ShotKind;
   timing: Timing;
   pos: Vec3; // ball position at the hit
+  speed: number; // ball speed (m/s) as it leaves the racket
+  hot: boolean; // struck with full Heat: faster
 }
 
 export type ContactSurface = "floor" | "glass" | "fence" | "net";
@@ -210,6 +238,9 @@ export interface FaultHighlight {
  */
 export type MatchEventKind = "point" | "game" | "set" | "fault" | "let" | "start" | "reset";
 
+/** What made a point special, for the Banner and the crowd. "byThree": a Smash that bounced in and left the Cage. */
+export type PointTag = "ace" | "smash" | "byThree" | "drop" | "longRally";
+
 export interface TeamStats {
   /** Shots struck, serves included. */
   shots: number;
@@ -218,6 +249,8 @@ export interface TeamStats {
   smashes: number;
   /** Points won. */
   points: number;
+  /** Fastest Shot, in km/h (rounded). */
+  fastestKmh: number;
 }
 
 export interface MatchStats {
@@ -253,6 +286,8 @@ export interface MatchMsg {
   eventKind: MatchEventKind | null;
   /** The team a point, game or set (or a double fault's point) went to; null otherwise. */
   eventTeam: Team | null;
+  /** What made the last point special; null otherwise. */
+  pointTag: PointTag | null;
   /** Explanation of why the last point ended (shown under the flash). */
   reason: string | null;
   /** What to highlight in the scene for the last point. */

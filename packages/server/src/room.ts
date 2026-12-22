@@ -11,38 +11,46 @@
 import type { WebSocket } from "ws";
 import {
   BALL,
+  BOT_LEVELS,
   COURT,
+  HEAT,
   LAG,
   PLAYER,
   REACTIONS,
+  SERVE,
   SNAPSHOT_RATE,
   SWING,
   TICK_DT,
   TICK_MS,
   TICK_RATE,
-  TOSS,
   encode,
   isNotable,
   replayLengthMs,
   judgeTiming,
-  offTimingSeverity,
+  holdPlayer,
   resolveKind,
-  shotVelocity,
+  launchServe,
+  launchShot,
+  standing,
   stepPlayer,
   swingConnects,
   timeToClosest,
+  velocityTo,
+  type BotLevel,
   type ContactEvent,
   type ContactSurface,
   type ReactionMsg,
+  type RequestedShot,
+  type ShotKind,
   type ReplaySkipMsg,
   type InputMsg,
   type KickedMsg,
   type MatchMsg,
+  type Motion,
   type PlayerInfo,
   type PlayerState,
   type RosterMsg,
   type ShotEvent,
-  type ShotKind,
   type Slot,
   type SnapshotMsg,
   type Team,
@@ -51,7 +59,7 @@ import {
   type VoteMsg,
   type WelcomeMsg,
 } from "@padel/shared";
-import { updateBots, type BotSeat } from "./bots.js";
+import { BotBrain, SERVE_PAUSE_MS, type BotSeat } from "./bots.js";
 import { BallHistory, type BallSample } from "./history.js";
 import { MatchEngine } from "./match.js";
 import { mulberry32, type Rng } from "./rng.js";
@@ -66,6 +74,22 @@ const isFiniteNumber = (v: unknown): v is number => typeof v === "number" && Num
 const isFiniteVec2 = (v: unknown): v is Vec2 =>
   typeof v === "object" && v !== null && isFiniteNumber((v as Vec2).x) && isFiniteNumber((v as Vec2).z);
 
+/** The fields of an input the room knows, and nothing else a client may have sent with them. */
+function cleanInput(i: InputMsg): InputMsg {
+  return {
+    t: "input",
+    seq: i.seq,
+    ts: isFiniteNumber(i.ts) ? i.ts : 0,
+    move: { x: i.move.x, z: i.move.z },
+    aim: { x: i.aim.x, z: i.aim.z },
+    target: { x: i.target.x, z: i.target.z },
+    shot: REQUESTABLE.includes(i.shot) ? i.shot : null,
+    dash: i.dash === true,
+    view: i.view,
+    serve: i.serve === true,
+  };
+}
+
 /**
  * Whether every number the room reads from an input is usable: finite vectors and view (a hostile
  * client can send NaN), and a non-negative safe-integer seq (it is echoed to everyone as `ack`).
@@ -76,6 +100,7 @@ function isValidInput(input: InputMsg): boolean {
     input.seq >= 0 &&
     isFiniteVec2(input.move) &&
     isFiniteVec2(input.aim) &&
+    isFiniteVec2(input.target) &&
     isFiniteNumber(input.view)
   );
 }
@@ -95,24 +120,28 @@ const BOT_NAMES = [
   "Roger du Flon", "Toblerone",
 ];
 
-interface PlayerSlot extends BotSeat {
+/** A seated player. Its `Motion` (pos, vel, dash, dashCd) only changes through `stepPlayer`, `holdPlayer` and `standing`. */
+interface PlayerSlot extends BotSeat, Motion {
   clientId: string;
   name: string;
   slot: Slot;
   team: Team;
   side: -1 | 1; // which half they currently defend
-  pos: { x: number; z: number };
   yaw: number;
+  /** Consecutive perfect Timings, 0 to HEAT.max. */
+  heat: number;
   input: InputMsg | null;
   inputQueue: InputMsg[]; // humans: one is consumed per tick, in order
   ack: number | undefined; // seq of the last input applied (humans)
   stepCredit: number; // humans: token bucket limiting inputs consumed per second
   starvedTicks: number; // humans: consecutive ticks that found the input queue empty
   /** Shot requested since the last tick that consumed it (captured on arrival; bots write it). */
-  shotRequested: "drive" | "lob" | null;
+  shotRequested: RequestedShot | null;
   /** The `view` time of the input that requested it: the moment the player saw. */
   shotView: number;
   serveRequested: boolean;
+  /** A swing that has met no ball yet: when it was asked for, and how far back its player sees. */
+  swing: { requested: RequestedShot; at: number; rewindMs: number } | null;
   lastSwingMs: number;
   lastReactionMs: number;
   lastSkipMs: number;
@@ -125,6 +154,19 @@ export interface Client {
   lastActivity: number; // Date.now() of the last real user interaction
 }
 
+/** Millimetres (and mm/s, and milliradians) are plenty on the wire, for a third of the bytes. */
+const round3 = (v: number) => Math.round(v * 1000) / 1000;
+/** Finer for what the client's prediction starts from, so it stays within a millimetre of ours. */
+const round4 = (v: number) => Math.round(v * 10_000) / 10_000;
+const roundVec3 = (v: Vec3): Vec3 => ({ x: round3(v.x), y: round3(v.y), z: round3(v.z) });
+
+/** What a player can ask for, to check a client's `shot`. */
+const REQUESTABLE: readonly unknown[] = ["drive", "lob", "drop"] satisfies RequestedShot[];
+/** An empty Seat beside a seated human is filled with a Bot after this long (rooms with `autoFill`). */
+export const AUTO_FILL_MS = 2500;
+
+/** Where a seeded room's clock starts (ms). */
+const SEEDED_START_MS = 1_000_000;
 const IDLE_KICK_MS = 60_000;
 const VOTE_TIMEOUT_MS = 30_000;
 const REMATCH_TIMEOUT_MS = 45_000;
@@ -152,6 +194,12 @@ export const INPUT_SURPLUS_KEEP = 3;
  */
 export const STALL_TICKS = 6;
 
+/** A player's Heat after a Shot: a perfect Timing adds one, a hot Shot spends it all, an early or late one loses it. */
+function heatAfter(heat: number, shot: ShotEvent): number {
+  if (shot.hot || shot.timing !== "perfect") return 0;
+  return Math.min(HEAT.max, heat + 1);
+}
+
 const TICKS_PER_SNAPSHOT = Math.max(1, Math.round(TICK_RATE / SNAPSHOT_RATE));
 
 export class Room {
@@ -161,9 +209,10 @@ export class Room {
   private timer: NodeJS.Timeout | null = null;
   /**
    * Simulation clock (ms): advances exactly TICK_MS per step, so match timings follow the ticks.
-   * Anchored at the wall clock so it keeps increasing across server restarts.
+   * Anchored at the wall clock so it keeps increasing across server restarts; a seeded room starts at
+   * a fixed time, since rounding in the ticks' sums would otherwise depend on when it was created.
    */
-  private clock = Date.now();
+  private clock: number;
   /** Recent ball states, so swings are judged against the ball the player saw. */
   private history = new BallHistory();
   /** Bumped whenever the ball's flight changes by fiat: a hit, a serve, a relaunch, a placement. */
@@ -174,8 +223,15 @@ export class Room {
   private lastSetupId = -1;
   private warmupIdle = 0;
   private botCounter = 0;
-  /** The team that last struck the ball (serve or rally hit): bots never swing at their own team's ball. */
-  private lastHitTeam: Team | null = null;
+  /** The last serve or rally hit: bots never swing at their own team's ball. */
+  private lastShot: { team: Team; kind: ShotKind } | null = null;
+  /** Bumped at every ball contact, for the Bots' forecast (with `hitSeq`). */
+  private flightSeq = 0;
+  /** The ball touched something in the last step. */
+  private touched = false;
+  /** What the ball has touched since the last hit. */
+  private sinceHit = { bounces: 0, offWall: false };
+  private bots = new BotBrain();
   private vote: {
     kind: "reset" | "rematch";
     accepted: Set<string>;
@@ -183,7 +239,7 @@ export class Room {
     initiator: string;
   } | null = null;
   /** Statistics of the current match, and the match id they belong to. */
-  private stats = new MatchStatsTracker(this.clock);
+  private stats: MatchStatsTracker;
   private statsMatchId = -1;
   /** The match id whose end has been handled (stats frozen, Rematch vote opened). */
   private endedMatchId = -1;
@@ -191,9 +247,10 @@ export class Room {
    * The current point, for its replay: when it was served, its shots, and the score it is played
    * at. A new one starts at each serve set-up (`pointSetupId` is the set-up it belongs to).
    */
-  private point: { startMs: number | null; shots: { team: Team; kind: ShotKind }[]; golden: boolean } = {
+  private point: { startMs: number | null; shots: number; hot: boolean; golden: boolean } = {
     startMs: null,
-    shots: [],
+    shots: 0,
+    hot: false,
     golden: false,
   };
   private pointSetupId = -1;
@@ -201,18 +258,30 @@ export class Room {
   private replayHoldUntil = 0;
   /** Spectators who asked to Take seat during a rally or a toss, oldest first: seated at the next point break. */
   private pendingSeats: string[] = [];
+  private botLevel: BotLevel = "club";
+  /** Since when a seated human has been short of players (clock, ms), for the auto-fill; null when not. */
+  private shortSince: number | null = null;
+  /** A human removed the Bots: no auto-fill until someone asks for one, or a new match. */
+  private botsDeclined = false;
 
   private constructor(
     private physics: PhysicsWorld,
     private match: MatchEngine,
-    /** Bot decisions only: seeded, so a seeded room replays the same match. */
+    /** Bot decisions and the warm-up ball: seeded, so a seeded room replays the same match. */
     private rng: Rng,
-  ) {}
+    /** Bots join a seated human by themselves. Off by default, so tests choose who plays. */
+    private autoFill: boolean,
+    startMs: number,
+  ) {
+    this.clock = startMs;
+    this.stats = new MatchStatsTracker(startMs);
+  }
 
   /** `seed` makes bot decisions reproducible (tests); the default is random. */
-  static async create(opts: { seed?: number } = {}): Promise<Room> {
+  static async create(opts: { seed?: number; autoFill?: boolean } = {}): Promise<Room> {
     const seed = opts.seed ?? Math.floor(Math.random() * 2 ** 32);
-    return new Room(await PhysicsWorld.create(), new MatchEngine(), mulberry32(seed));
+    const startMs = opts.seed === undefined ? Date.now() : SEEDED_START_MS;
+    return new Room(await PhysicsWorld.create(), new MatchEngine(), mulberry32(seed), opts.autoFill ?? false, startMs);
   }
 
   start(): void {
@@ -245,6 +314,12 @@ export class Room {
     return this.clock;
   }
 
+  /** The ball's flight was just set by fiat: a hit, a serve, a placement. */
+  private newFlight(): void {
+    this.hitSeq++;
+    this.sinceHit = { bounces: 0, offWall: false };
+  }
+
   /** Test only: the given team wins the set at once and the match ends. */
   debugEndMatch(winner: Team): void {
     this.match.debugEndMatch(winner);
@@ -253,7 +328,7 @@ export class Room {
   /** Test and dev only: teleport the ball and give it a velocity. Counts as a new flight. */
   debugPlaceBall(pos: Vec3, vel: Vec3): void {
     this.physics.placeBall(pos, vel);
-    this.hitSeq++;
+    this.newFlight();
   }
 
   addClient(client: Client): void {
@@ -270,7 +345,33 @@ export class Room {
   /** Spawn an AI bot into a free seat. Only a seated human may ask. */
   addBot(requesterId: string): boolean {
     if (!this.isSeated(requesterId)) return false;
+    this.botsDeclined = false;
     return this.spawnBot();
+  }
+
+  /** Set how well every Bot plays. Only a seated human may ask. */
+  setBotLevel(requesterId: string, level: BotLevel): boolean {
+    if (!this.isSeated(requesterId) || !BOT_LEVELS.includes(level) || level === this.botLevel) return false;
+    this.botLevel = level;
+    this.broadcastRoster();
+    return true;
+  }
+
+  /** Test and tools only: set the Bots' level without a human. */
+  debugBotLevel(level: BotLevel): void {
+    this.botLevel = level;
+  }
+
+  /** Fill the empty Seats with Bots once a human has been short of players for AUTO_FILL_MS. */
+  private fillWithBots(now: number): void {
+    const short = this.humanPlayerIds().length > 0 && this.slots.size < SLOT_ORDER.length;
+    if (!this.autoFill || !short || this.botsDeclined || this.match.phase === "over") {
+      this.shortSince = null;
+      return;
+    }
+    this.shortSince ??= now;
+    if (now - this.shortSince < AUTO_FILL_MS) return;
+    while (this.spawnBot());
   }
 
   /** Test only: seat up to `n` bots without a human. */
@@ -295,6 +396,7 @@ export class Room {
   /** Remove all AI bots. Only a seated human may ask. */
   clearBots(requesterId: string): boolean {
     if (!this.isSeated(requesterId)) return false;
+    this.botsDeclined = true;
     let removed = false;
     for (const [slot, ps] of [...this.slots]) {
       if (ps.isBot) {
@@ -332,7 +434,8 @@ export class Room {
       slot: seat,
       team,
       side: this.match.sideOf(team),
-      pos: this.homePosition(seat, this.match.sideOf(team)),
+      ...standing(this.homePosition(seat, this.match.sideOf(team))),
+      heat: 0,
       yaw: this.match.sideOf(team) < 0 ? 0 : Math.PI,
       input: null,
       inputQueue: [],
@@ -342,11 +445,10 @@ export class Room {
       shotRequested: null,
       shotView: 0,
       serveRequested: false,
+      swing: null,
       lastSwingMs: 0,
       isBot,
       serveReadyAt: 0,
-      botArmed: true,
-      botSwingAtS: null,
       lastReactionMs: 0,
       lastSkipMs: 0,
     };
@@ -364,10 +466,15 @@ export class Room {
    * point to end, and is dropped if no Seat is open by then. Returns whether the request was seated or queued.
    */
   takeSeat(clientId: string): boolean {
-    if (!this.clients.has(clientId) || this.seatOf(clientId) || !this.seatOpen()) return false;
+    if (!this.canTakeSeat(clientId)) return false;
     if (!this.seatingDeferred()) return this.seatTaker(clientId);
     if (!this.pendingSeats.includes(clientId)) this.pendingSeats.push(clientId);
     return true;
+  }
+
+  /** Whether `takeSeat` would seat or queue this connection. */
+  canTakeSeat(clientId: string): boolean {
+    return this.clients.has(clientId) && !this.seatOf(clientId) && this.seatOpen();
   }
 
   /** A seated player skips the replay for everyone (at most once a second each). */
@@ -378,11 +485,13 @@ export class Room {
     if (now - ps.lastSkipMs < SKIP_REPLAY_COOLDOWN_MS) return false;
     ps.lastSkipMs = now;
     this.sendAll(encode({ t: "replayskip" } satisfies ReplaySkipMsg));
+    // Nobody is watching it any more: a Bot may serve.
+    this.replayHoldUntil = Math.min(this.replayHoldUntil, this.clock + SERVE_PAUSE_MS);
     return true;
   }
 
   /** The Welcome for a connection: a player with their seat, or a spectator. */
-  welcomeMessage(clientId: string): WelcomeMsg {
+  welcomeMessage(clientId: string, seatPending = false): WelcomeMsg {
     const ps = this.seatOf(clientId);
     return {
       t: "welcome",
@@ -393,6 +502,7 @@ export class Room {
       court: { ...COURT },
       tickRate: TICK_RATE,
       snapshotRate: SNAPSHOT_RATE,
+      ...(seatPending && { seatPending }),
     };
   }
 
@@ -422,7 +532,7 @@ export class Room {
     const ps = this.fillSlot(clientId, client.name, false, slot)!;
     if (bot) {
       // Take over where the Bot stood: no teleport.
-      ps.pos = { ...bot.pos };
+      Object.assign(ps, standing(bot.pos));
       ps.yaw = bot.yaw;
       console.log(`[seat] ${client.name} replaced ${bot.name} as ${slot}`);
     }
@@ -474,6 +584,7 @@ export class Room {
     // The last human left: the bots go too (no CPU spent on an empty court, no stale bots-only Final).
     if (freed && this.humanPlayerIds().length === 0) {
       for (const [slot, ps] of [...this.slots]) if (ps.isBot) this.slots.delete(slot);
+      this.botsDeclined = false;
     }
     if (freed) this.syncMatchRoster();
     // Always rebroadcast: removing a spectator changes the count without
@@ -487,13 +598,14 @@ export class Room {
     }
   }
 
-  handleInput(clientId: string, input: InputMsg): void {
-    if (!isValidInput(input)) return;
+  handleInput(clientId: string, msg: InputMsg): void {
+    if (!isValidInput(msg)) return;
+    const input = cleanInput(msg);
     for (const ps of this.slots.values()) {
       if (ps.clientId === clientId) {
         ps.inputQueue.push(input);
         if (ps.inputQueue.length > MAX_QUEUED_INPUTS) ps.inputQueue.shift();
-        if (input.shot === "drive" || input.shot === "lob") {
+        if (input.shot !== null) {
           ps.shotRequested = input.shot;
           ps.shotView = input.view;
         }
@@ -582,6 +694,7 @@ export class Room {
     const needed = this.humanPlayerIds();
     if (needed.length > 0 && needed.every((pid) => this.vote!.accepted.has(pid))) {
       this.vote = null;
+      this.botsDeclined = false;
       this.match.resetMatch(this.clock);
       this.broadcastMatch();
     }
@@ -614,7 +727,7 @@ export class Room {
     const winner = this.match.takePointWinner();
     if (winner) {
       stats.point(winner);
-      this.holdForReplay(winner);
+      this.holdForReplay();
     }
     const id = this.match.currentMatchId;
     if (this.match.phase === "over" && this.endedMatchId !== id) {
@@ -628,12 +741,10 @@ export class Room {
    * A point was won: if clients will replay it (the same rules as their director), hold Bots'
    * tosses until that replay is over. Humans can still cut it short by tossing.
    */
-  private holdForReplay(winner: Team): void {
-    const { shots, startMs, golden } = this.point;
-    let lastWinnerShot: ShotKind | null = null;
-    for (const s of shots) if (s.team === winner) lastWinnerShot = s.kind;
+  private holdForReplay(): void {
+    const { shots, hot, startMs, golden } = this.point;
     const matchPoint = this.match.phase === "over";
-    if (isNotable({ shots: shots.length, lastWinnerShot, goldenPoint: golden, matchPoint })) {
+    if (isNotable({ shots, tag: this.match.lastPointTag, hot, goldenPoint: golden, matchPoint })) {
       this.replayHoldUntil = this.clock + replayLengthMs(startMs, this.clock);
     }
   }
@@ -646,17 +757,20 @@ export class Room {
     if (this.match.phase !== "serve" || this.match.currentSetupId === this.pointSetupId) return;
     this.pointSetupId = this.match.currentSetupId;
     const m = this.match.toMessage(); // the score this point is played at
-    this.point = { startMs: null, shots: [], golden: !m.tiebreak && m.pointA === "40" && m.pointB === "40" };
+    this.point = { startMs: null, shots: 0, hot: false, golden: !m.tiebreak && m.pointA === "40" && m.pointB === "40" };
   }
 
   /** Report a Shot in the next snapshot, and count it in the point and the match stats (unless warming up). */
   private recordShot(ps: PlayerSlot, shot: ShotEvent): void {
     this.pendingShots.push(shot);
+    ps.heat = heatAfter(ps.heat, shot);
     if (this.match.phase === "warmup") return;
     if (shot.kind === "serve") this.point.startMs = this.clock;
-    this.point.shots.push({ team: ps.team, kind: shot.kind });
-    this.currentStats().shot(ps.team, shot.kind, shot.timing);
+    this.point.shots++;
+    this.point.hot = shot.hot;
+    this.currentStats().shot(ps.team, shot);
   }
+
   /** Per-tick session upkeep: vote timeout and idle auto-kick. */
   private maintainSession(): void {
     const now = Date.now();
@@ -708,14 +822,19 @@ export class Room {
     this.trackPointSetup(); // a set-up between ticks (a roster change, a reset vote)
     // Take seat requests made during a rally or a toss wait for the point to end.
     if (this.pendingSeats.length > 0 && !this.seatingDeferred()) this.seatPending();
+    this.fillWithBots(now);
     // Keep each player's defended side in sync with the match (handles swaps).
     for (const ps of this.slots.values()) ps.side = this.match.sideOf(ps.team);
 
-    updateBots(
+    this.bots.update(
       {
         seats: [...this.slots.values()],
-        ball: this.physics.ballState(),
-        lastHitTeam: this.lastHitTeam,
+        ball: this.physics.ballMotion(),
+        flightSeq: this.flightSeq,
+        ...this.sinceHit,
+        hitSeq: this.hitSeq,
+        lastShot: this.lastShot,
+        level: this.botLevel,
         match: this.match,
         rng: this.rng,
         strikeServe: (ps, at, aimPoint) => this.strikeServe(ps, at, aimPoint),
@@ -731,6 +850,13 @@ export class Room {
     }
 
     const contacts = this.physics.step();
+    // The physics reports a contact a tick before the ball has turned: the new flight starts after that.
+    if (this.touched) this.flightSeq++;
+    this.touched = contacts.length > 0;
+    for (const c of contacts) {
+      if (c.kind === "floor") this.sinceHit.bounces++;
+      else if (c.kind !== "net") this.sinceHit.offWall = true;
+    }
     for (const c of contacts) {
       this.pendingContacts.push({ surface: contactSurface(c), pos: c.pos, speed: c.speed });
     }
@@ -777,34 +903,31 @@ export class Room {
       if (ps.shotRequested && this.match.tossElapsed(now) !== null) {
         ps.shotRequested = null;
         const strikeTime = now - clamp(now - ps.shotView, 0, LAG.maxRewindMs);
-        this.strikeServe(ps, strikeTime, this.serveAimPoint(ps));
+        this.strikeServe(ps, strikeTime, this.targetOf(ps));
       }
     }
   }
 
-  /** The ground point along the server's aim, |z| + TOSS.aimBeyondM out: in the opponents' half. */
-  private serveAimPoint(ps: PlayerSlot): Vec2 {
-    const aim = ps.input?.aim;
-    const dir = aim && (aim.x !== 0 || aim.z !== 0) ? aim : { x: 0, z: -ps.side };
-    const len = Math.hypot(dir.x, dir.z);
-    const reach = Math.abs(ps.pos.z) + TOSS.aimBeyondM;
-    return { x: ps.pos.x + (dir.x / len) * reach, z: ps.pos.z + (dir.z / len) * reach };
+  /** The ground point the player is pointing at (the middle of the far half before their first input). */
+  private targetOf(ps: PlayerSlot): Vec2 {
+    return ps.input?.target ?? { x: 0, z: -ps.side * COURT.length * 0.25 };
   }
 
   /** `strikeTime` is when the strike happened: rewound for humans, the present for bots. */
   private strikeServe(ps: PlayerSlot, strikeTime: number, aimPoint: Vec2): void {
     const struck = this.match.strikeServe(ps.slot, strikeTime, aimPoint);
     if (!struck) return;
-    this.physics.launchServe(struck.launch.from, struck.launch.to);
-    this.hitSeq++;
-    this.lastHitTeam = ps.team;
+    this.physics.placeBall(struck.from, launchServe(struck.from, struck.landing));
+    this.newFlight();
+    this.lastShot = { team: ps.team, kind: "serve" };
     this.recordShot(ps, {
       slot: ps.slot,
       kind: "serve",
       timing: struck.timing,
       pos: this.physics.ballPosition(),
+      speed: this.physics.ballSpeed(),
+      hot: false,
     });
-    ps.botArmed = false; // don't lunge at our own serve
   }
 
   private integratePlayers(): void {
@@ -816,8 +939,7 @@ export class Room {
       // `ps.input` directly every tick.
       const locked = this.match.phase === "serve" && ps.slot === server;
       if (ps.isBot) {
-        const move = ps.input ? ps.input.move : { x: 0, z: 0 };
-        this.applyMove(ps, move, locked);
+        this.applyMove(ps, ps.input, locked);
       } else {
         // Token bucket: +1 credit per tick (capped), -1 per consumed input, so a
         // client flooding inputs cannot sustain more than one step per tick.
@@ -835,97 +957,107 @@ export class Room {
           consumed = true;
           ps.input = next;
           ps.ack = next.seq;
-          this.applyMove(ps, next.move, locked);
+          this.applyMove(ps, next, locked);
         }
         ps.starvedTicks = consumed ? 0 : ps.starvedTicks + 1;
-        if (!consumed) this.applyMove(ps, { x: 0, z: 0 }, locked);
+        // A late input is only late: wait for it as we are, so the client's prediction still holds.
+        // In a stall nobody is steering: brake.
+        if (ps.starvedTicks >= STALL_TICKS) this.applyMove(ps, null, locked);
       }
       const aim = ps.input?.aim;
       if (aim && (aim.x !== 0 || aim.z !== 0)) ps.yaw = Math.atan2(aim.x, aim.z);
     }
   }
 
-  /** The serving player is locked at the serve spot until they serve. */
-  private applyMove(ps: PlayerSlot, move: Vec2, locked: boolean): void {
-    if (locked) return;
-    const p = stepPlayer(ps.pos, move, ps.side, TICK_DT);
-    ps.pos.x = p.x;
-    ps.pos.z = p.z;
+  /** One movement step under `input` (null: hands off). The serving player is locked at the serve spot until they serve. */
+  private applyMove(ps: PlayerSlot, input: InputMsg | null, locked: boolean): void {
+    const next = locked
+      ? holdPlayer(ps, TICK_DT)
+      : stepPlayer(ps, input?.move ?? { x: 0, z: 0 }, ps.side, TICK_DT, input?.dash === true);
+    Object.assign(ps, next);
   }
 
   /**
-   * Resolve this tick's swings, each judged against the ball as the player saw it: rewound
+   * Resolve the swings under way, each judged against the ball as the player saw it: rewound
    * to their `view` (at most LAG.maxRewindMs; bots see the present). A swing at a ball that
    * someone has hit since that moment misses. Reach, Smash height and Timing come from the
    * seen ball; the new velocity goes onto the live one.
+   *
+   * A swing that finds nothing in reach stays live for SWING.liveMs, so a click just before the
+   * ball arrives still meets it. Its Timing is the click's, so it is as early as it was.
    */
   private resolveSwings(now: number): void {
     const inRally = this.match.phase === "rally";
     for (const ps of this.slots.values()) {
-      const requested = ps.shotRequested;
-      if (requested === null) continue;
-      ps.shotRequested = null;
-      if (now - ps.lastSwingMs < SWING.cooldownMs) continue;
-      ps.lastSwingMs = now;
+      if (ps.shotRequested !== null) {
+        const requested = ps.shotRequested;
+        ps.shotRequested = null;
+        if (now - ps.lastSwingMs >= SWING.cooldownMs) {
+          ps.lastSwingMs = now;
+          ps.swing = { requested, at: now, rewindMs: ps.isBot ? 0 : clamp(now - ps.shotView, 0, LAG.maxRewindMs) };
+        }
+      }
+      const swing = ps.swing;
+      if (!swing) continue;
+      const elapsedMs = now - swing.at;
+      if (elapsedMs > SWING.liveMs) {
+        ps.swing = null;
+        continue;
+      }
 
       const live = this.physics.ballState();
       const present: BallSample = { time: now, ...live, hitSeq: this.hitSeq };
-      const rewindMs = ps.isBot ? 0 : clamp(now - ps.shotView, 0, LAG.maxRewindMs);
-      const seen = rewindMs > 0 ? (this.history.at(now - rewindMs) ?? present) : present;
-      if (seen.hitSeq !== present.hitSeq) continue;
-
-      const racket = { x: ps.pos.x, y: PLAYER.racketHeight, z: ps.pos.z };
-      if (!swingConnects(racket.x, racket.y, racket.z, seen.pos, PLAYER.reach + BALL.radius)) {
+      const seen = swing.rewindMs > 0 ? (this.history.at(now - swing.rewindMs) ?? present) : present;
+      if (seen.hitSeq !== present.hitSeq) {
+        ps.swing = null;
         continue;
       }
+
+      const racket = { x: ps.pos.x, y: PLAYER.racketHeight, z: ps.pos.z };
+      if (!swingConnects(racket.x, racket.y, racket.z, seen.pos, PLAYER.reach + BALL.radius)) continue;
+      ps.swing = null;
+
+      // A ball reached across the net is struck at it.
+      const ownSide = Math.sign(seen.pos.z) === ps.side;
+      const kind = resolveKind(swing.requested, seen.pos.y, ownSide ? Math.abs(seen.pos.z) : 0);
       // In a rally, only a legal hit actually moves the ball (an illegal one —
       // hitting your own serve, or a double touch — must not).
-      if (inRally && !this.match.hit(ps.slot, ps.team, now)) continue;
+      if (inRally && !this.match.hit(ps.slot, ps.team, now, kind)) continue;
 
-      // Struck on our own side: aim from the contact (a ball reached across the net is at it).
-      const ownSide = Math.sign(seen.pos.z) === ps.side;
-      const distToNet = ownSide ? Math.abs(seen.pos.z) : 0;
-      const kind = resolveKind(requested, seen.pos.y, distToNet);
       const rel = { x: seen.pos.x - racket.x, y: seen.pos.y - racket.y, z: seen.pos.z - racket.z };
-      const tClosest = timeToClosest(rel, seen.vel);
-      const timing = judgeTiming(tClosest);
-      const contact = ownSide ? { y: seen.pos.y, distToNet } : undefined;
-      // Humans and bots alike: how far off the timing is sets how much it costs.
-      const v = shotVelocity(kind, timing, this.shotAim(ps), contact, offTimingSeverity(tClosest));
-      this.physics.setBallVelocity(v.x, v.y, v.z);
-      this.hitSeq++;
-      if (inRally) this.lastHitTeam = ps.team;
-      this.recordShot(ps, { slot: ps.slot, kind, timing, pos: live.pos });
+      const tClosest = timeToClosest(rel, seen.vel) + elapsedMs / 1000;
+      const hot = ps.heat >= HEAT.max && (kind === "drive" || kind === "smash");
+      const { vel, spin, bounce } = launchShot(kind, live.pos, this.targetOf(ps), ps.side, tClosest, hot);
+      this.physics.strikeBall(vel, spin, bounce);
+      this.newFlight();
+      if (inRally) this.lastShot = { team: ps.team, kind };
+      this.recordShot(ps, {
+        slot: ps.slot,
+        kind,
+        timing: judgeTiming(tClosest),
+        pos: live.pos,
+        speed: Math.hypot(vel.x, vel.y, vel.z),
+        hot,
+      });
     }
   }
 
-  /** The player's aim as a unit ground direction (straight at the far end if they have none). */
-  private shotAim(ps: PlayerSlot): Vec2 {
-    const aim = ps.input?.aim;
-    const len = aim ? Math.hypot(aim.x, aim.z) : 0;
-    return aim && len > 1e-6 ? { x: aim.x / len, z: aim.z / len } : { x: 0, z: -ps.side };
-  }
-
-  /** Teleport the server, the receiver and the server's partner into place when a point is set up, and
-   *  keep the server pinned at the serve spot while awaiting the serve. */
+  /** Put the server, the receiver and their partners in place when a point is set up (Bots have walked
+   *  there; whoever is close enough stays put), and keep the server pinned at the serve spot while awaiting the serve. */
   private placeServeAvatars(): void {
     if (this.match.phase !== "serve") return;
     if (this.match.currentSetupId !== this.lastSetupId) {
       this.lastSetupId = this.match.currentSetupId;
-      for (const stand of [this.match.receiverStand(), this.match.partnerStand()]) {
+      for (const stand of [this.match.receiverStand(), this.match.partnerStand(), this.match.receiverPartnerStand()]) {
         const ps = stand && this.slots.get(stand.slot);
-        if (ps) {
-          ps.pos.x = stand.x;
-          ps.pos.z = stand.z;
-        }
+        if (ps && Math.hypot(ps.pos.x - stand.x, ps.pos.z - stand.z) > SERVE.standSlackM) Object.assign(ps, { ...standing(stand), dashCd: ps.dashCd });
       }
     }
     const s = this.match.serverStand();
     if (s) {
       const ps = this.slots.get(s.slot);
       if (ps) {
-        ps.pos.x = s.x;
-        ps.pos.z = s.z;
+        ps.pos = { x: s.x, z: s.z };
         ps.yaw = ps.side < 0 ? 0 : Math.PI;
       }
     }
@@ -937,7 +1069,7 @@ export class Room {
    */
   private holdBall(pos: Vec3): void {
     const p = this.physics.ballPosition();
-    if (Math.hypot(pos.x - p.x, pos.y - p.y, pos.z - p.z) > LAG.teleportM) this.hitSeq++;
+    if (Math.hypot(pos.x - p.x, pos.y - p.y, pos.z - p.z) > LAG.teleportM) this.newFlight();
     this.physics.holdBall(pos);
   }
 
@@ -948,11 +1080,10 @@ export class Room {
     this.warmupIdle = resting ? this.warmupIdle + 1 : 0;
     if (this.warmupIdle >= 90) {
       this.warmupIdle = 0;
-      this.hitSeq++;
-      this.physics.launchServe(
-        { x: 0, y: 3, z: 0 },
-        { x: (Math.random() - 0.5) * 6, y: 0, z: (Math.random() - 0.5) * 12 },
-      );
+      this.newFlight();
+      const from = { x: 0, y: 3, z: 0 };
+      const to = { x: (this.rng() - 0.5) * 6, y: BALL.radius, z: (this.rng() - 0.5) * 12 };
+      this.physics.placeBall(from, velocityTo(from, to, 1.1));
     }
   }
 
@@ -963,8 +1094,13 @@ export class Room {
     for (const ps of this.slots.values()) {
       out.push({
         slot: ps.slot,
-        pos: { x: ps.pos.x, y: 0, z: ps.pos.z },
-        yaw: ps.yaw,
+        pos: { x: round4(ps.pos.x), y: 0, z: round4(ps.pos.z) },
+        yaw: round3(ps.yaw),
+        vel: { x: round4(ps.vel.x), z: round4(ps.vel.z) },
+        // Whole: a rounded timer would end a tick early or late in the client's prediction.
+        dash: ps.dash,
+        dashCd: ps.dashCd,
+        heat: ps.heat,
         ...(ps.ack !== undefined && { ack: ps.ack }),
       });
     }
@@ -977,14 +1113,15 @@ export class Room {
     this.pendingShots = [];
     this.pendingContacts = [];
     if (this.clients.size === 0) return;
+    const ball = this.physics.ballState();
     const snapshot: SnapshotMsg = {
       t: "snapshot",
       tick: this.tick,
-      serverTime: this.clock,
-      ball: this.physics.ballState(),
+      serverTime: round3(this.clock),
+      ball: { pos: roundVec3(ball.pos), vel: roundVec3(ball.vel) },
       players: this.buildPlayerStates(),
-      ...(shots.length > 0 && { shots }),
-      ...(contacts.length > 0 && { contacts }),
+      ...(shots.length > 0 && { shots: shots.map((s) => ({ ...s, pos: roundVec3(s.pos), speed: round3(s.speed) })) }),
+      ...(contacts.length > 0 && { contacts: contacts.map((c) => ({ ...c, pos: roundVec3(c.pos), speed: round3(c.speed) })) }),
     };
     this.sendAll(encode(snapshot));
   }
@@ -1007,6 +1144,7 @@ export class Room {
       // Spectators are connected humans not occupying a player slot.
       spectatorCount: Math.max(0, this.clients.size - humanPlayers),
       seatOpen: this.seatOpen(),
+      botLevel: this.botLevel,
     };
     this.sendAll(encode(roster));
   }

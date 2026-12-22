@@ -10,19 +10,22 @@ import {
   type FaultHighlight,
   type InputMsg,
   type MatchMsg,
+  type PointTag,
   type Team,
   type Vec2,
   type VoteMsg,
 } from "@padel/shared";
 import type { BannerItem } from "./hud/banner.js";
-import { bannerFor, goldenPointBanner } from "./hud/copy.js";
+import { bannerFor, goldenPointBanner, matchPointBanner, pointCaption } from "./hud/copy.js";
+import { LESSONS, type Lesson } from "./hud/coach.js";
+import { QUALITY_LEVELS, type QualityLevel } from "./world/quality.js";
 
 // ── Dev query parameters ─────────────────────────────────────────────────────
 
 /** What the dev query parameters ask for (`pnpm shoot` and manual checks). */
 export interface DevParams {
-  /** ?quality=high|low pins the renderer quality (the shoot tool measures each level). */
-  quality: "high" | "low" | null;
+  /** ?quality=high|medium|low pins the renderer quality (the shoot tool measures each level). */
+  quality: QualityLevel | null;
   /** ?forceReplay=1: every point is notable, so `pnpm shoot` can catch a replay. */
   forceReplay: boolean;
   /** ?finalCard=1: the Final card with synthetic stats and an open Rematch vote. */
@@ -37,6 +40,12 @@ export interface DevParams {
   join: string | null;
   /** &bots=<n> (0-3, with ?join): bots to add once seated; set to 0 once they are asked for. */
   bots: number;
+  /** ?hud=1: the live rally graphics held at sample values (Heat, Dash, speed, rally count, match point). */
+  hud: boolean;
+  /** ?coach=<lesson>: that coaching prompt held on screen; ?coach=all teaches from the start. */
+  coach: Lesson | "all" | null;
+  /** &watch=1 (with ?join): join as a Spectator, taking no Seat. */
+  watch: boolean;
   /** &autoserve=1 (with ?join): serve by itself so `pnpm shoot` can show rallies. */
   autoServe: boolean;
   /** ?tray=1: the emote tray open. */
@@ -59,6 +68,9 @@ export const NO_DEV_PARAMS: DevParams = {
   banner: null,
   join: null,
   bots: 0,
+  hud: false,
+  coach: null,
+  watch: false,
   autoServe: false,
   tray: false,
   fault: null,
@@ -77,9 +89,10 @@ export function readDevParams(search: string): DevParams {
   const highlight = fault === null ? null : devFaultHighlight(fault);
   const at = q.get("faultAt");
   const joinView = q.get("joinView");
+  const coach = q.get("coach");
   const room = q.get("roomStatus")?.split(",").map(Number);
   return {
-    quality: quality === "high" || quality === "low" ? quality : null,
+    quality: QUALITY_LEVELS.find((l) => l === quality) ?? null,
     forceReplay: q.get("forceReplay") === "1",
     finalCard: q.get("finalCard") === "1",
     controls: q.get("controls") === "1",
@@ -87,6 +100,9 @@ export function readDevParams(search: string): DevParams {
     banner: banner === null ? null : devBannerItem(banner),
     join,
     bots: join === null ? 0 : Math.max(0, Math.min(3, Number(q.get("bots") ?? 0) || 0)),
+    hud: q.get("hud") === "1",
+    coach: coach === "all" ? "all" : (LESSONS.find((l) => l === coach) ?? null),
+    watch: join !== null && q.get("watch") === "1",
     autoServe: join !== null && q.get("autoserve") === "1",
     tray: q.get("tray") === "1",
     fault: highlight ? { highlight, freezeMs: at === null ? null : Number(at) } : null,
@@ -97,17 +113,45 @@ export function readDevParams(search: string): DevParams {
 
 // ── Dev Banner (?banner=<kind>) ──────────────────────────────────────────────
 
-/** A sample Banner for a kind ("golden", "game", "set", "fault", "let", "start", "reset") or its title. */
+const TAGS: Record<string, PointTag> = { ace: "ace", smash: "smash", bythree: "byThree", drop: "drop", longrally: "longRally" };
+
+/**
+ * A sample Banner for a kind ("golden", "matchpoint", "game", "set", "fault", "let", "start", "reset"),
+ * its title, "point", or a point tag ("ace", "smash", "bythree", "drop", "longrally").
+ */
 export function devBannerItem(raw: string): BannerItem | null {
   const k = raw.toLowerCase().replace(/[\s_-]+/g, "");
-  if (k === "golden" || k === "goldenpoint") return { copy: goldenPointBanner(5, 4), durationMs: Infinity };
+  if (k === "golden" || k === "goldenpoint") return { copy: goldenPointBanner(5, 4), size: "big", durationMs: Infinity };
+  if (k === "matchpoint") {
+    return { copy: matchPointBanner("A", { gamesA: 5, gamesB: 3, pointA: "40", pointB: "15" }), size: "big", durationMs: Infinity };
+  }
+  const tag = TAGS[k] ?? null;
+  if (tag || k === "point") {
+    const copy = pointCaption(tag === "drop" ? "B" : "A", tag, "DOUBLE BOUNCE", { hitter: "FRIBOURG-GO…", shots: 24 });
+    return { copy, size: tag === "byThree" ? "big" : tag ? "tag" : "caption", durationMs: Infinity };
+  }
   const kinds = { game: "game", set: "set&match", fault: "fault", let: "let", start: "match", reset: "reset" } as const;
   for (const [kind, title] of Object.entries(kinds) as [keyof typeof kinds, string][]) {
     if (k !== kind && k !== title) continue;
     const copy = bannerFor(kind, kind === "game" || kind === "set" ? "A" : null, 5, 4, kind === "fault" ? "Into the net" : null);
-    return copy ? { copy, durationMs: Infinity } : null;
+    if (!copy) return null;
+    const item: BannerItem = { copy, size: kind === "fault" || kind === "let" ? "caption" : "big", durationMs: Infinity };
+    if (kind === "start" || kind === "reset") item.top = true;
+    return item;
   }
   return null;
+}
+
+// ── Dev rally graphics (?hud=1) ──────────────────────────────────────────────
+
+/** Sample values for the live graphics, called every so often: a hot serve-winner's worth of everything. */
+export function devHud(show: { speed(shot: { slot: "B1"; kind: "smash"; speed: number; hot: boolean }): void; rally(n: number): void }): void {
+  const draw = (): void => {
+    show.speed({ slot: "B1", kind: "smash", speed: 35.3, hot: true });
+    show.rally(24);
+  };
+  draw();
+  window.setInterval(draw, 1500);
 }
 
 // ── Dev Final card (?finalCard=1) ────────────────────────────────────────────
@@ -130,12 +174,13 @@ export function devFinalMatch(winner: Team): MatchMsg {
     event: "SET & MATCH",
     eventKind: "set",
     eventTeam: winner,
+    pointTag: null,
     reason: null,
     highlight: null,
     winner,
     stats: {
-      A: { shots: 132, perfect: 51, smashes: 9, points: 31 },
-      B: { shots: 118, perfect: 34, smashes: 5, points: 24 },
+      A: { shots: 132, perfect: 51, smashes: 9, points: 31, fastestKmh: 127 },
+      B: { shots: 118, perfect: 34, smashes: 5, points: 24, fastestKmh: 114 },
       longestRally: 17,
       durationS: 642,
     },
@@ -266,12 +311,16 @@ export class AutoServe {
 
   /** Unit aim from the serve spot to the centre of the diagonal service box. */
   aimAtBoxCentre(from: { x: number; z: number }): Vec2 {
-    const side = this.host.side();
-    const target = { x: (-Math.sign(from.x) * COURT.width) / 4, z: (-side * SERVICE_LINE_DIST) / 2 };
+    const target = this.boxCentre(from);
     const dx = target.x - from.x;
     const dz = target.z - from.z;
     const len = Math.hypot(dx, dz);
     return { x: dx / len, z: dz / len };
+  }
+
+  /** The centre of the diagonal service box, seen from the serve spot. */
+  boxCentre(from: { x: number; z: number }): Vec2 {
+    return { x: (-Math.sign(from.x) * COURT.width) / 4, z: (-this.host.side() * SERVICE_LINE_DIST) / 2 };
   }
 
   /** Estimated server clock (ms) right now. */

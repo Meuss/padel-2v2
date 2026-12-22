@@ -6,6 +6,25 @@ spectates.
 
 **Play:** https://meuss.github.io/padel-2v2/
 
+## V3
+
+V3 was built with **Claude Opus 5.6** (in Claude Code). V2 looked like a broadcast; V3 plays like padel.
+
+| A rally in the Player cam | Instant replay |
+|---|---|
+| ![V3: a rally in the Player cam](docs/screenshots/v3.png) | ![V3: an Instant replay](docs/screenshots/v3-replay.png) |
+
+![V3: the join screen over the arena](docs/screenshots/v3-join.png)
+
+- Shots land where you point: Drive, Lob, a new Drop, and a Smash that can leave the cage (by three).
+- The glass matters: deep balls come off it and stay playable.
+- Movement with weight, a Dash, and Heat: three perfect Timings in a row make the next Drive or Smash hot.
+- Bots that play as a pair, at three levels, and fill empty seats by themselves.
+- A landing marker, a Timing clock and short first-match tips.
+- An indoor arena with an animated crowd, new light, turf, glass and net.
+- Players that run, shuffle and lunge on strides measured from motion capture, with a stroke for each Shot.
+- Shot speeds, a rally counter, slow-motion replays, and a soundscape built from real recordings.
+
 ## V1 → V2
 
 V2 is a full redesign built with **Claude Opus 5.5** (in Claude Code). It covers
@@ -55,7 +74,8 @@ pnpm dev          # client on http://localhost:5173, server on :8080
 | `pnpm test` | Vitest, all packages |
 | `pnpm build` | Production client build → `packages/client/dist` |
 
-To test a full match alone, open the game and press `B` three times to add bots.
+To play alone, open the game and wait a moment: bots fill the empty seats by themselves
+(`N` sends them away, `B` adds one).
 Bots serve by themselves; you serve with `Space` then a click.
 
 ## How to play
@@ -63,14 +83,18 @@ Bots serve by themselves; you serve with `Space` then a click.
 | Input | Action |
 |---|---|
 | `WASD` / arrows | Move (relative to your side of the court) |
-| Mouse | Aim |
+| `Shift` | Dash |
+| Mouse | Aim: point at where the ball should land |
 | Left-click | Drive |
 | Right-click | Lob |
+| `Q` | Drop |
 | (automatic) | Smash, when the ball is high at contact |
 | `Space`, then click | Toss, then click at the top of the toss to serve |
 | `Enter` | Skip a replay (for everyone) |
 | `M` | Sound on / off |
 | `E` | Reaction emote |
+| `L` | Bot level: rookie, club, pro |
+| `T` | Skip the first-match tips |
 | `?` | Controls |
 | `B` / `N` | Add a bot / clear all bots |
 | Take seat | Spectators: replace a bot or fill an empty seat |
@@ -96,9 +120,10 @@ packages/
     src/world/    arena, court & cage, players, cameras, hit feedback, fault animations
     src/hud/      score bug, Banner, Final card, votes, controls, join screen
     src/replay/   Instant replay: recorder, director, player
-    src/audio/    synthesized sound (Web Audio)
+    src/audio/    recorded sound, mixed live (Web Audio); sources in public/audio/SOURCE.md
 scripts/shoot.mjs  headless screenshots + render stats (`pnpm shoot`, dev server running)
-docs/              screenshots, design comps, V2 spec and plans
+scripts/sim-rallies.ts  seeded bot matches, measured: rally length, cage contacts, winners
+docs/              screenshots, design comps, specs and plans
 ```
 
 - Gameplay tuning (ball speed, swing power, court size, scoring rules) lives in

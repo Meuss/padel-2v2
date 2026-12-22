@@ -1,10 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { PLAYER, TICK_DT, type InputMsg, type Vec2 } from "@padel/shared";
+import { PLAYER, TICK_DT, standing, stepPlayer, type InputMsg, type Vec2 } from "@padel/shared";
 import { INPUT_SURPLUS_KEEP, Room, STALL_TICKS } from "../src/room.js";
 import { fakeClient } from "./fakes.js";
 
 function input(seq: number, move: Vec2): InputMsg {
-  return { t: "input", seq, ts: 0, move, aim: { x: 0, z: 1 }, shot: null, view: 0, serve: false };
+  return { t: "input", seq, ts: 0, move, aim: { x: 0, z: 1 }, target: { x: 0, z: 6 }, shot: null, dash: false, view: 0, serve: false };
+}
+
+/** A1's z after `n` inputs of running forward from its home spot. */
+function forwardZ(n: number): number {
+  let m = standing({ x: -2.5, z: -5 });
+  for (let i = 0; i < n; i++) m = stepPlayer(m, { x: 0, z: 1 }, -1, TICK_DT);
+  return m.pos.z;
 }
 
 async function seatedRoom() {
@@ -16,6 +23,7 @@ async function seatedRoom() {
   return { room, p, me };
 }
 
+// Positions are read off a snapshot, which rounds them: compared to the millimetre.
 describe("server input queue", () => {
   it("applies one queued input per tick and acks its seq", async () => {
     const { room, me } = await seatedRoom();
@@ -24,25 +32,26 @@ describe("server input queue", () => {
     room.step();
     room.step(); // a snapshot goes out every 3rd tick
     expect(me().ack).toBe(3);
-    expect(me().pos.z).toBeCloseTo(-5 + 3 * PLAYER.speed * TICK_DT, 6);
+    expect(me().pos.z).toBeCloseTo(forwardZ(3), 3);
     room.stop();
   });
 
   it("does not move when no input is queued", async () => {
     const { room, me } = await seatedRoom();
     room.handleInput("p1", input(1, { x: 0, z: 1 }));
-    for (let i = 0; i < 6; i++) room.step();
+    for (let i = 0; i < 3; i++) room.step(); // short of a stall: the late input is waited for
     expect(me().ack).toBe(1);
-    expect(me().pos.z).toBeCloseTo(-5 + PLAYER.speed * TICK_DT, 6);
+    expect(me().pos.z).toBeCloseTo(forwardZ(1), 3);
     room.stop();
   });
 
   it("caps the queue so a flood cannot build up lag", async () => {
     const { room, me } = await seatedRoom();
     for (let seq = 1; seq <= 20; seq++) room.handleInput("p1", input(seq, { x: 0, z: 1 }));
-    for (let i = 0; i < 21; i++) room.step();
+    // The eight kept inputs drain two at a time: read them before the queue has been dry for a stall.
+    for (let i = 0; i < 9; i++) room.step();
     expect(me().ack).toBe(20);
-    expect(me().pos.z).toBeCloseTo(-5 + 8 * PLAYER.speed * TICK_DT, 6);
+    expect(me().pos.z).toBeCloseTo(forwardZ(8), 3);
     room.stop();
   });
 
@@ -64,7 +73,7 @@ describe("server input queue", () => {
     for (let seq = 1; seq <= 6; seq++) room.handleInput("p1", input(seq, { x: 0, z: 1 }));
     for (let i = 0; i < 6; i++) room.step(); // two inputs per tick while the queue is > 2
     expect(me().ack).toBe(6);
-    expect(me().pos.z).toBeCloseTo(-5 + 6 * PLAYER.speed * TICK_DT, 6);
+    expect(me().pos.z).toBeCloseTo(forwardZ(6), 3);
     room.stop();
   });
 
@@ -119,7 +128,7 @@ describe("server input queue", () => {
     for (let i = 0; i < n; i++) room.step();
     expect(a1.inputQueue).toEqual([]);
     expect(me().ack).toBe(n);
-    expect(me().pos.z).toBeCloseTo(-5 + n * PLAYER.speed * TICK_DT, 6); // every input applied once
+    expect(me().pos.z).toBeCloseTo(forwardZ(n), 3); // every input applied once
     room.stop();
   });
 
@@ -142,7 +151,7 @@ describe("server input queue", () => {
     room.stop();
   });
 
-  it("drops inputs whose move, aim or view is not a finite number", async () => {
+  it("drops inputs whose move, aim, target or view is not a finite number", async () => {
     const { room, p, me } = await seatedRoom();
     const bad: InputMsg[] = [
       { ...input(1, { x: Number.NaN, z: 1 }) },
@@ -152,6 +161,8 @@ describe("server input queue", () => {
       // A hostile client can send anything that parses as JSON.
       { ...input(5, { x: 0, z: 1 }), aim: null as unknown as Vec2 },
       { ...input(6, { x: 0, z: 1 }), view: "soon" as unknown as number },
+      { ...input(7, { x: 0, z: 1 }), target: { x: 0, z: Number.NaN } },
+      { ...input(8, { x: 0, z: 1 }), target: undefined as unknown as Vec2 },
     ];
     for (const b of bad) room.handleInput("p1", b);
     room.step();
@@ -161,12 +172,38 @@ describe("server input queue", () => {
     expect(me().pos).toEqual({ x: -2.5, y: 0, z: -5 });
     expect(p.last("snapshot")!.shots).toBeUndefined();
 
-    room.handleInput("p1", input(7, { x: 0, z: 1 }));
+    room.handleInput("p1", input(9, { x: 0, z: 1 }));
     room.step();
     room.step();
     room.step();
-    expect(me().ack).toBe(7);
+    expect(me().ack).toBe(9);
+    room.stop();
+  });
+
+  it("brakes a player whose inputs stop arriving, instead of freezing them at speed", async () => {
+    const { room, me } = await seatedRoom();
+    for (let seq = 1; seq <= 8; seq++) {
+      room.handleInput("p1", input(seq, { x: 0, z: 1 }));
+      room.step();
+    }
+    room.step(); // tick 9: a snapshot
+    expect(me().vel.z).toBeCloseTo(PLAYER.speed);
+    for (let i = 0; i < 18; i++) room.step();
+    expect(me().vel).toEqual({ x: 0, z: 0 });
+    room.stop();
+  });
+
+  it("a dash moves the player further, only on the tick it is asked for, and reports its recharge", async () => {
+    const { room, me } = await seatedRoom();
+    for (let seq = 1; seq <= 12; seq++) {
+      // Anything but `true` is not a dash.
+      const dash = seq === 1 ? true : ("yes" as unknown as boolean);
+      room.handleInput("p1", { ...input(seq, { x: 0, z: 1 }), dash });
+      room.step();
+    }
+    expect(me().pos.z).toBeGreaterThan(forwardZ(12) + 0.8);
+    expect(me().dash).toBeGreaterThan(0);
+    expect(me().dashCd).toBeGreaterThan(1.9);
     room.stop();
   });
 });
-

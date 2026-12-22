@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Room } from "../src/room.js";
-import { fakeClient } from "./fakes.js";
+import { fakeClient, sendInput } from "./fakes.js";
 
 const SEED = 11;
 
@@ -72,9 +72,7 @@ describe("the server leaving between points", () => {
     const p1 = clients[0]!;
     const server = p1.last("match")!.serverSlot!;
     // A toss left to expire is a fault: the pause before the second serve follows.
-    room.handleInput(idAt(server), {
-      t: "input", seq: 1, ts: 0, move: { x: 0, z: 0 }, aim: { x: 0, z: 1 }, shot: null, view: room.serverTime, serve: true,
-    });
+    sendInput(room, idAt(server), { serve: true });
     let steps = 0;
     while (p1.last("match")!.phase !== "between" && steps++ < 600) room.step();
     expect(p1.last("match")!.phase).toBe("between");

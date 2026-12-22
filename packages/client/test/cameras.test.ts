@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { describe, expect, it } from "vitest";
-import { broadcastCamPose, CameraRig, cutawaySide, playerCamPose, stepFrameShift } from "../src/world/cameras.js";
+import { broadcastCamPose, CameraRig, cutawaySide, playerCamPose, replayCamPose, stepFrameShift } from "../src/world/cameras.js";
 
 describe("playerCamPose", () => {
   it("sits behind the back glass, high, with a long lens (side -1)", () => {
@@ -75,6 +75,106 @@ describe("playerCamPose framing (16:9 projection)", () => {
       expectInFrame(ndc(pose, [0, 0, -side * 10]));
     });
   }
+});
+
+describe("playerCamPose steadiness", () => {
+  it("holds the whole court, own back glass to far one, wherever the ball is", () => {
+    for (const pz of [-3, -6, -9]) {
+      for (const bz of [-9.5, 0, 9.5]) {
+        const pose = playerCamPose({ x: 0, z: pz }, { x: 0, z: bz }, -1);
+        for (const x of [-4.5, 0, 4.5]) {
+          expectInFrame(ndc(pose, [x, 0, -9.7]));
+          expectInFrame(ndc(pose, [x, 2, 10]));
+        }
+      }
+    }
+  });
+
+  it("hardly moves the aimed ground point while the ball crosses the court", () => {
+    // The pointer rests on the far service line; the ball flies from one end to the other.
+    const a = ndc(playerCamPose({ x: 0, z: -6 }, { x: -3, z: 6 }, -1), [0, 0, 7]);
+    const b = ndc(playerCamPose({ x: 0, z: -6 }, { x: 3, z: -6 }, -1), [0, 0, 7]);
+    expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeLessThan(0.08);
+  });
+});
+
+describe("replayCamPose", () => {
+  for (const side of [-1, 1] as const) {
+    it(`keeps the ball in the picture from the viewer's own end (side ${side})`, () => {
+      for (const t of [0, 2, 8]) {
+        for (const x of [-4.8, 0, 4.8]) {
+          for (const z of [-9.7, -5, 0, 5, 9.7]) {
+            for (const y of [0.1, 3, 6]) {
+              const pose = replayCamPose({ x, y, z }, t, side);
+              expect(Math.sign(pose.pos.z)).toBe(side);
+              expectInFrame(ndc(pose, [x, y, z]));
+            }
+          }
+        }
+      }
+    });
+
+    it(`never lets a player fill the picture (side ${side})`, () => {
+      for (const z of [-9.5, -7, 0, 7]) {
+        for (const x of [-4, 0, 4]) {
+          const pose = replayCamPose({ x, y: 1, z }, 0, side);
+          const h = ndc(pose, [x, 1.85, side * 9.5]).y - ndc(pose, [x, 0, side * 9.5]).y;
+          expect(h / 2).toBeLessThan(0.45);
+        }
+      }
+    });
+  }
+});
+
+describe("CameraRig.cut", () => {
+  const settled = (cam: THREE.PerspectiveCamera, pose: { pos: THREE.Vector3; look: THREE.Vector3; fov: number }) => {
+    expect(cam.position.distanceTo(pose.pos)).toBeLessThan(1e-6);
+    expect(cam.fov).toBeCloseTo(pose.fov, 6);
+    const look = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
+    expect(look.angleTo(pose.look.clone().sub(pose.pos))).toBeLessThan(1e-6);
+  };
+
+  it("draws the settled Player cam on the first frame after a replay", () => {
+    const cam = new THREE.PerspectiveCamera(36, 1, 0.1, 300);
+    const rig = new CameraRig(cam);
+    rig.setMode("replay");
+    rig.setTargets({ x: 1, z: -6 }, { x: 0, y: 1, z: 8 }, -1);
+    for (let i = 0; i < 60; i++) rig.update(1 / 60);
+    rig.setMode("player");
+    rig.cut();
+    rig.setTargets({ x: 2, z: -8 }, { x: 2, y: 1, z: -8 }, -1);
+    rig.update(1 / 60);
+    settled(cam, playerCamPose({ x: 2, z: -8 }, { x: 2, z: -8 }, -1));
+    expect(rig.justCut).toBe(true);
+    rig.update(1 / 60);
+    expect(rig.justCut).toBe(false);
+  });
+
+  it("cuts on a side change instead of flying through the court", () => {
+    const cam = new THREE.PerspectiveCamera(36, 1, 0.1, 300);
+    const rig = new CameraRig(cam);
+    rig.setMode("player");
+    rig.setTargets({ x: 1, z: -6 }, null, -1);
+    for (let i = 0; i < 180; i++) rig.update(1 / 60);
+    rig.setTargets({ x: 1, z: 6 }, null, 1);
+    rig.update(1 / 60);
+    settled(cam, playerCamPose({ x: 1, z: 6 }, null, 1));
+  });
+});
+
+describe("CameraRig.punch", () => {
+  it("tightens the lens for a moment, then lets go completely", () => {
+    const cam = new THREE.PerspectiveCamera(38, 1, 0.1, 300);
+    const rig = new CameraRig(cam);
+    rig.update(1 / 60);
+    const before = cam.fov;
+    rig.punch();
+    rig.update(1 / 60);
+    expect(cam.fov).toBeLessThan(before - 1);
+    expect(cam.fov).toBeGreaterThan(before - 3);
+    for (let i = 0; i < 120; i++) rig.update(1 / 60);
+    expect(cam.fov).toBeCloseTo(38, 2);
+  });
 });
 
 describe("broadcastCamPose", () => {

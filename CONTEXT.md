@@ -13,7 +13,7 @@ Someone connected to the room who does not hold a seat; watches through the Broa
 _Avoid_: Viewer, observer
 
 **Bot**:
-A server-controlled Player filling an empty Seat, at one fixed skill level. Serves with perfect Timing, and holds its toss while a notable Point is being replayed. Bots leave when the last human does.
+A server-controlled Player filling an empty Seat, at the room's Bot level (rookie, club or pro, set by any human Player). Plays by the same reach, speed and Timing rules as everyone, mistakes included, and holds its toss while a notable Point is being replayed. Bots join a waiting human by themselves, and leave when the last human does.
 _Avoid_: AI, CPU
 
 **Seat**:
@@ -43,7 +43,7 @@ The deciding point at 40–40; whichever Team wins it takes the Game. Replaces a
 _Avoid_: Deuce, advantage, punto de oro
 
 **Tiebreak**:
-The Game played at 6–6 to decide the Set.
+The Game played at 6–6 to decide the Set. The first server serves one Point, then each Player two in turn; the Teams change ends every six Points.
 
 **Cage**:
 The walls around the court: glass panels and metal mesh (called the fence in copy), at regulation heights. The ball plays off both, but bounces differently off each.
@@ -81,8 +81,17 @@ A high, deep Shot over the opponents, sent by choice.
 **Smash**:
 An overhead Shot that happens automatically when the ball is high above the Player at contact.
 
+**Drop**:
+A soft, short Shot with backspin that dies after its bounce, sent by choice. Mistimed, it sits up.
+
+**By three**:
+A Smash that bounces in and then leaves the Cage: the Point goes to the hitter. It takes a hot Smash, or a steep one from right at the net: an ordinary Smash stays low.
+
+**Heat**:
+What consecutive perfect Timings build. When it is full, the next Drive or Smash is hot (faster); an early or late Shot empties it.
+
 **Timing**:
-How well a Shot is struck: early, perfect, or late. Changes the Shot's power and accuracy, and is shown by the Timing arc under the hitter.
+How well a Shot is struck: early, perfect, or late. A perfect Shot lands where the Player points; an early one lands short and a late one long, off to one side. Shown by the Timing arc under the hitter.
 
 ## Presentation
 
@@ -90,11 +99,17 @@ How well a Shot is struck: early, perfect, or late. Changes the Shot's power and
 A Player's view from behind their own Side, framed like a broadcast lens.
 
 **Broadcast cam**:
-The TV-style view, elevated behind one end of the court and gently tracking the ball. Spectators watch through it, and everyone sees Instant replays through it.
+The TV-style view, elevated behind one end of the court and gently tracking the ball. Spectators watch through it.
 _Avoid_: Spectator cam, TV cam
 
+**Replay cam**:
+The closer, lower view everyone sees Instant replays through, from the viewer's own end. The picture cuts to it and back, as on TV.
+
 **Instant replay**:
-A short, slowed re-showing of a notable Point (a long Rally, a Smash winner, the Golden point or the Match point) between Points, seen by everyone under a REPLAY tag. Any human Player can skip it for everyone. A human's toss cuts it short; Bots wait for it to end.
+A short, slowed re-showing of a notable Point (a long Rally, an ace, a Drop winner, a hot Smash winner, by three, the Golden point or the Match point) between Points, seen by everyone under a REPLAY tag. Any human Player can skip it for everyone. A human's toss cuts it short; Bots wait for it to end.
+
+**Dash**:
+A short burst of speed (Shift) to reach a far ball, then a couple of seconds to recharge.
 
 **Banner**:
 The big lower-third caption shown between Points (GAME, GOLDEN POINT, SET & MATCH, FAULT, LET).

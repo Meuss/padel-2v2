@@ -88,17 +88,19 @@ export function arrowKeys(label = "Arrow keys"): SVGSVGElement {
   );
 }
 
-/** A mouse seen from above, its left or right button lit. */
-export function mouse(button: "left" | "right", label: string | null = button === "left" ? "Left click" : "Right click"): SVGSVGElement {
+const MOUSE_LABEL = { left: "Left click", right: "Right click", none: "Mouse" } as const;
+
+/** A mouse seen from above, its left or right button lit; null lights neither (moving it). */
+export function mouse(button: "left" | "right" | null, label: string | null = MOUSE_LABEL[button ?? "none"]): SVGSVGElement {
   const w = 16;
-  const root = svg(w, KEY, `mouse-${button}`, label);
+  const root = svg(w, KEY, `mouse-${button ?? "move"}`, label);
   // The body: a 13 × 20 capsule, so each button is a quarter circle over a short straight.
   const lit =
     button === "left"
       ? "M8 1.25 A6.75 6.75 0 0 0 1.25 8 V9.5 H8 Z"
       : "M8 1.25 A6.75 6.75 0 0 1 14.75 8 V9.5 H8 Z";
+  if (button) root.append(el("path", { d: lit, class: "glyph-hl" }));
   root.append(
-    el("path", { d: lit, class: "glyph-hl" }),
     el("rect", { x: 1.25, y: 1.25, width: 13.5, height: 19.5, rx: 6.75, class: "glyph-line" }),
     el("path", { d: "M8 1.25 V9.5 M1.25 9.5 H14.75", class: "glyph-line" }),
   );

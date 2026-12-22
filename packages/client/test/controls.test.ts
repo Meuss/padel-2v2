@@ -1,19 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { cardOffersReset, controlRows, escapeCloses, legendRows, persistSeenOnClose, shouldShowCard } from "../src/hud/controls.js";
+import { cardOffersReset, controlRows, escapeCloses, legendRows, nextLevel } from "../src/hud/controls.js";
 
 const keysOf = (rows: { keys: string[] }[]) => rows.map((r) => r.keys.join("+"));
 
 describe("controlRows", () => {
-  it("gives a Player WASD and the arrow keys to move", () => {
+  it("gives a Player WASD and the arrow keys to move, and Shift to dash", () => {
     const { move } = controlRows("player");
-    expect(keysOf(move)).toEqual(["WASD", "ARROWS"]);
+    expect(keysOf(move)).toEqual(["WASD", "ARROWS", "SHIFT"]);
   });
 
-  it("gives a Player left click for the Drive and right click for the Lob, then the automatic Smash", () => {
+  it("gives a Player left click for the Drive, right click for the Lob and Q for the Drop, then the automatic Smash", () => {
     const { hit } = controlRows("player");
     expect(hit[0]).toEqual({ keys: ["LMB"], label: "Drive" });
     expect(hit[1]).toEqual({ keys: ["RMB"], label: "Lob" });
-    expect(hit.some((r) => r.keys.length === 0 && r.label === "Smash: automatic when the ball is high")).toBe(true);
+    expect(hit[2]).toEqual({ keys: ["Q"], label: "Drop" });
+    expect(hit.some((r) => r.keys.length === 0 && r.label === "A high ball near the net becomes a Smash")).toBe(true);
   });
 
   it("gives a Player the serve, react, sound, skip and bot keys", () => {
@@ -32,10 +33,12 @@ describe("controlRows", () => {
 });
 
 describe("legendRows", () => {
-  it("shows a Player the Drive, the Lob and the serve", () => {
+  it("shows a Player the three Shots, the dash and the serve", () => {
     expect(legendRows("player")).toEqual([
       { keys: ["LMB"], label: "Drive" },
       { keys: ["RMB"], label: "Lob" },
+      { keys: ["Q"], label: "Drop" },
+      { keys: ["SHIFT"], label: "Dash" },
       { keys: ["SPACE"], label: "Serve" },
     ]);
   });
@@ -45,28 +48,11 @@ describe("legendRows", () => {
   });
 });
 
-describe("persistSeenOnClose", () => {
-  it("remembers a closed Player card", () => {
-    expect(persistSeenOnClose("player")).toBe(true);
-  });
-
-  it("does not let a closed Spectator card use up the first-time Player card", () => {
-    expect(persistSeenOnClose("spectator")).toBe(false);
-  });
-});
-
-describe("shouldShowCard", () => {
-  it("shows the card to a Player who has not seen it", () => {
-    expect(shouldShowCard(false, "player")).toBe(true);
-  });
-
-  it("does not show it again once seen", () => {
-    expect(shouldShowCard(true, "player")).toBe(false);
-  });
-
-  it("never opens it by itself for a Spectator", () => {
-    expect(shouldShowCard(false, "spectator")).toBe(false);
-    expect(shouldShowCard(true, "spectator")).toBe(false);
+describe("nextLevel", () => {
+  it("steps through the Bots' levels and starts again", () => {
+    expect(nextLevel("rookie")).toBe("club");
+    expect(nextLevel("club")).toBe("pro");
+    expect(nextLevel("pro")).toBe("rookie");
   });
 });
 

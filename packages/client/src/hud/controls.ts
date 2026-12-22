@@ -1,11 +1,13 @@
 /**
- * The controls, shown two ways: a centred card the first time a Player joins (and on "?"), and an
- * always-on compact legend, bottom-right, with the "?" key and the three hits a new player must
- * know (left click Drive, right click Lob, Space serve). Spectators get "?" alone, and a card with
- * only what they can do (TAKE SEAT, M).
- * controlRows, legendRows and shouldShowCard are pure (unit tested); the classes only draw them.
+ * The controls, shown two ways: a centred card on "?" (the coaching teaches a first match, coach.ts),
+ * and an always-on compact legend, bottom-right, with the "?" key and the keys a Player needs in a
+ * rally. The card also sets the Bots' level. Spectators get "?" alone, and a card with only what
+ * they can do (TAKE SEAT, M).
+ * controlRows, legendRows and nextLevel are pure (unit tested); the classes only draw them.
  */
-import type { Role } from "@padel/shared";
+import { BOT_LEVELS, type BotLevel, type Role } from "@padel/shared";
+import { button } from "./button.js";
+import { botLevelLabel } from "./copy.js";
 import { arrowKeys, keycap, mouse, wasdKeys } from "./glyphs.js";
 
 /**
@@ -20,11 +22,10 @@ export interface ControlRow {
   note?: string;
 }
 
-/** Remembers that the card was closed once, so it opens by itself only the first time. */
-export const CONTROLS_SEEN_KEY = "mpc-controls-seen";
-
 const DRIVE: ControlRow = { keys: ["LMB"], label: "Drive" };
 const LOB: ControlRow = { keys: ["RMB"], label: "Lob" };
+const DROP: ControlRow = { keys: ["Q"], label: "Drop" };
+const DASH: ControlRow = { keys: ["SHIFT"], label: "Dash" };
 
 /** Everything the card lists for a role: how to move, how to hit, and the rest. Pure. */
 export function controlRows(role: Role): { move: ControlRow[]; hit: ControlRow[]; other: ControlRow[] } {
@@ -42,12 +43,15 @@ export function controlRows(role: Role): { move: ControlRow[]; hit: ControlRow[]
     move: [
       { keys: ["WASD"], label: "Move" },
       { keys: ["ARROWS"], label: "Move" },
+      DASH,
     ],
     hit: [
       DRIVE,
       LOB,
-      { keys: [], label: "Smash: automatic when the ball is high" },
-      { keys: [], label: "Aim: point the mouse at the court" },
+      DROP,
+      { keys: [], label: "The ball goes where the mouse points" },
+      { keys: [], label: "A high ball near the net becomes a Smash" },
+      { keys: [], label: "3 perfect hits in a row: the next is hot" },
     ],
     other: [
       { keys: ["SPACE"], label: "Serve", note: "SPACE to toss · CLICK at the top" },
@@ -59,19 +63,14 @@ export function controlRows(role: Role): { move: ControlRow[]; hit: ControlRow[]
   };
 }
 
-/** The compact legend beside "?": the Drive, the Lob and the serve, for Players only. Pure. */
+/** The compact legend beside "?": the three Shots, the dash and the serve, for Players only. Pure. */
 export function legendRows(role: Role): ControlRow[] {
-  return role === "player" ? [DRIVE, LOB, { keys: ["SPACE"], label: "Serve" }] : [];
+  return role === "player" ? [DRIVE, LOB, DROP, DASH, { keys: ["SPACE"], label: "Serve" }] : [];
 }
 
-/** Closing the card counts as "seen" only for the Player card: a Spectator still gets it on taking a seat. Pure. */
-export function persistSeenOnClose(role: Role): boolean {
-  return role === "player";
-}
-
-/** The card opens by itself once, for a Player who has not closed it before. Pure. */
-export function shouldShowCard(seen: boolean, role: Role): boolean {
-  return role === "player" && !seen;
+/** The level after `level` (L steps through them, then starts again). Pure. */
+export function nextLevel(level: BotLevel): BotLevel {
+  return BOT_LEVELS[(BOT_LEVELS.indexOf(level) + 1) % BOT_LEVELS.length]!;
 }
 
 /** What Esc closes, topmost first: the controls card, then the emote tray. Pure. */
@@ -142,11 +141,14 @@ export function cardOffersReset(role: Role): boolean {
 export class ControlsCard {
   private role: Role | null = null;
   private open = false;
+  private level: BotLevel = "club";
+  private levels: HTMLButtonElement[] = [];
 
   constructor(
     private readonly root: HTMLElement,
     private readonly onGotIt: () => void,
     private readonly onReset: () => void,
+    private readonly onLevel: (level: BotLevel) => void,
   ) {
     root.setAttribute("role", "dialog");
     root.setAttribute("aria-label", "Controls");
@@ -156,9 +158,10 @@ export class ControlsCard {
     return this.open;
   }
 
-  /** The role the card was last drawn for. */
-  get shownRole(): Role | null {
-    return this.role;
+  /** The Bots' level, from the roster. */
+  setLevel(level: BotLevel): void {
+    this.level = level;
+    this.levels.forEach((b, i) => b.setAttribute("aria-checked", String(BOT_LEVELS[i] === level)));
   }
 
   show(role: Role): void {
@@ -184,10 +187,16 @@ export class ControlsCard {
       const moveCol = div("ct-col ct-move");
       const moveGlyphs = div("ct-move-keys");
       move.forEach((row, i) => {
+        // Two ways to move, then the dash on its own line.
+        if (row.label !== "Move") return;
         if (i > 0) moveGlyphs.append(div("ct-or", "or"));
         moveGlyphs.append(keyGroup(row.keys));
       });
-      moveCol.append(div("ct-colhead", "Move"), moveGlyphs);
+      const dash = div("ct-dash");
+      dash.append(keyGroup(DASH.keys), div("ct-fig-label", DASH.label));
+      const dashNote = div("ct-notes");
+      dashNote.append(div("ct-note", "A burst to reach a far ball, then a rest"));
+      moveCol.append(div("ct-colhead", "Move"), moveGlyphs, dash, dashNote);
 
       const hitCol = div("ct-col ct-hit");
       const mice = div("ct-mice");
@@ -212,6 +221,7 @@ export class ControlsCard {
       list.append(line);
     }
     parts.push(list);
+    if (cardOffersReset(role)) parts.push(this.levelRow());
 
     const again = div("ct-again");
     again.append(keycap("?", null), div("ct-again-label", "shows this again"));
@@ -243,9 +253,26 @@ export class ControlsCard {
 
     this.root.replaceChildren(...parts);
   }
+
+  /** The Bots' level: three keys of one switch. Every Bot changes at once, for everyone. */
+  private levelRow(): HTMLDivElement {
+    const row = div("ct-level");
+    const group = div("ct-seg");
+    group.setAttribute("role", "radiogroup");
+    group.setAttribute("aria-label", "Bot level");
+    this.levels = BOT_LEVELS.map((level) => {
+      const b = button("ct-segbtn", botLevelLabel(level), () => this.onLevel(level));
+      b.setAttribute("role", "radio");
+      group.append(b);
+      return b;
+    });
+    row.append(keyGroup(["L"]), div("ct-label", "Bot level"), group);
+    this.setLevel(this.level);
+    return row;
+  }
 }
 
-/** The compact legend, bottom-right: the "?" key (toggles the card) and, for Players, three hints. */
+/** The compact legend, bottom-right: the "?" key (toggles the card) and, for Players, the rally keys. */
 export class ControlsLegend {
   private role: Role | null = null;
   private readonly help: HTMLButtonElement;

@@ -13,14 +13,15 @@ import {
   BALL,
   CAGE,
   COURT,
+  FLOOR,
   GLASS,
   GRAVITY,
   MESH,
-  SERVE,
   TICK_DT,
   netHeightAt,
   sideX,
   surfaceAt,
+  type BallMotion,
   type Vec3,
 } from "@padel/shared";
 
@@ -41,6 +42,10 @@ export interface Contact {
   speed: number;
 }
 
+/** How far (m) the ground reaches beyond the cage. */
+const OUTSIDE_M = 60;
+
+const NO_SPIN: Vec3 = { x: 0, y: 0, z: 0 };
 const isWall = (c: Contact) => c.kind === "glass" || c.kind === "mesh";
 
 /**
@@ -87,10 +92,19 @@ export class PhysicsWorld {
     };
 
     add(
-      RAPIER.ColliderDesc.cuboid(halfW, t, halfL).setRestitution(0.6),
+      RAPIER.ColliderDesc.cuboid(halfW, t, halfL).setRestitution(FLOOR.restitution).setFriction(FLOOR.friction),
       fixed(0, -t, 0),
       "floor",
     );
+
+    // Around the cage, for a ball that has left it. Not a kind of its own: the point is over by then.
+    // Its slabs stay clear of the court's floor, so no ball in play ever meets a seam.
+    for (const s of [-1, 1]) {
+      const land = (desc: RAPIER.ColliderDesc, body: RAPIER.RigidBody) =>
+        world.createCollider(desc.setRestitution(FLOOR.restitution).setFriction(FLOOR.friction), body);
+      land(RAPIER.ColliderDesc.cuboid(OUTSIDE_M, t, OUTSIDE_M / 2), fixed(0, -t, s * (halfL + 3 * t + OUTSIDE_M / 2)));
+      land(RAPIER.ColliderDesc.cuboid(OUTSIDE_M / 2, t, halfL + 3 * t), fixed(s * (halfW + 3 * t + OUTSIDE_M / 2), -t, 0));
+    }
 
     // The cage: one slab per panel, open above the panels. Each slab sits just outside the
     // court, so its inner face is exactly on the court's edge (where the client draws it).
@@ -135,6 +149,7 @@ export class PhysicsWorld {
     const ballCollider = world.createCollider(
       RAPIER.ColliderDesc.ball(BALL.radius)
         .setRestitution(BALL.restitution)
+        .setFriction(BALL.friction)
         .setDensity(2)
         .setActiveEvents(RAPIER.ActiveEvents.COLLISION_EVENTS),
       ballBody,
@@ -187,6 +202,12 @@ export class PhysicsWorld {
     return { x: p.x, y: p.y, z: p.z };
   }
 
+  /** The ball's full motion, for a forecast. */
+  ballMotion(): BallMotion {
+    const w = this.ball.angvel();
+    return { ...this.ballState(), spin: { x: w.x, y: w.y, z: w.z }, bounce: this.ball.collider(0).restitution() };
+  }
+
   ballSpeed(): number {
     const v = this.ball.linvel();
     return Math.hypot(v.x, v.y, v.z);
@@ -195,37 +216,14 @@ export class PhysicsWorld {
   /** Teleport the ball with a given velocity (tests and dev tools). */
   placeBall(pos: Vec3, vel: Vec3): void {
     this.ball.setTranslation(pos, true);
+    this.strikeBall(vel);
+  }
+
+  /** Strike the ball where it is: a swing sets its velocity, its spin and how it will bounce, whatever it had. */
+  strikeBall(vel: Vec3, spin: Vec3 = NO_SPIN, bounce: number = BALL.restitution): void {
     this.ball.setLinvel(vel, true);
-    this.ball.setAngvel({ x: 0, y: 0, z: 0 }, true);
-  }
-
-  /** Directly set the ball's velocity — used to resolve a player's swing. A hit clears the spin, as a placement does. */
-  setBallVelocity(x: number, y: number, z: number): void {
-    this.ball.setLinvel({ x, y, z }, true);
-    this.ball.setAngvel({ x: 0, y: 0, z: 0 }, true);
-  }
-
-  /**
-   * Place the ball at `from` and launch it to land near `to` after flightTime.
-   * The launch accounts for the ball's linear damping (dv/dt = -c·v, plus gravity on
-   * y), so an aimed serve lands where it was aimed rather than ~1.5 m short.
-   */
-  launchServe(from: Vec3, to: Vec3): void {
-    const T = SERVE.flightTime;
-    const c = BALL.linearDamping;
-    // Distance covered in T per unit of initial speed: (1 - e^{-cT}) / c (→ T as c → 0).
-    const k = c > 1e-6 ? (1 - Math.exp(-c * T)) / c : T;
-    const drift = c > 1e-6 ? GRAVITY / c : 0; // terminal-velocity term of the y solution
-    this.ball.setTranslation(from, true);
-    this.ball.setLinvel(
-      {
-        x: (to.x - from.x) / k,
-        y: c > 1e-6 ? (to.y - from.y + drift * T) / k - drift : (to.y - from.y) / T + 0.5 * GRAVITY * T,
-        z: (to.z - from.z) / k,
-      },
-      true,
-    );
-    this.ball.setAngvel({ x: 0, y: 0, z: 0 }, true);
+    this.ball.setAngvel(spin, true);
+    this.ball.collider(0).setRestitution(bounce);
   }
 
   /** Freeze the ball at a position (serve setup / between points). */

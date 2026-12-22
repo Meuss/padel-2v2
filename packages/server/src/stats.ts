@@ -1,10 +1,10 @@
 /**
- * Match statistics for the Final card: per-team Shots, perfect Timing, Smashes and points won,
+ * Match statistics for the Final card: per-team Shots, perfect Timing, Smashes, points won and fastest Shot,
  * the longest Rally, and the match length. The room feeds it every Shot and every point.
  */
-import type { MatchStats, ShotKind, Team, TeamStats, Timing } from "@padel/shared";
+import type { MatchStats, ShotEvent, Team, TeamStats } from "@padel/shared";
 
-const emptyTeam = (): TeamStats => ({ shots: 0, perfect: 0, smashes: 0, points: 0 });
+const emptyTeam = (): TeamStats => ({ shots: 0, perfect: 0, smashes: 0, points: 0, fastestKmh: 0 });
 
 export class MatchStatsTracker {
   private teams: Record<Team, TeamStats> = { A: emptyTeam(), B: emptyTeam() };
@@ -16,11 +16,12 @@ export class MatchStatsTracker {
   /** `startedAt` is the room's simulation clock (ms) when the match started. */
   constructor(private readonly startedAt: number) {}
 
-  shot(team: Team, kind: ShotKind, timing: Timing): void {
+  shot(team: Team, { kind, timing, speed }: Pick<ShotEvent, "kind" | "timing" | "speed">): void {
     const t = this.teams[team];
     t.shots++;
     if (timing === "perfect") t.perfect++;
     if (kind === "smash") t.smashes++;
+    t.fastestKmh = Math.max(t.fastestKmh, Math.round(speed * 3.6));
     this.rally = kind === "serve" ? 1 : this.rally + 1;
   }
 

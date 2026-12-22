@@ -1,81 +1,139 @@
 /**
- * Hit feedback: the Timing arc under the hitter, the ball trail, the impact flash,
- * contact puffs and glass ripples, the ground marker under the ball and the Smash
- * camera shake.
+ * Hit feedback: everything the ball does to the world, and the world to the ball. The flash and
+ * felt at the racket, the Timing gauge at the hitter's feet, the trail, sand and scuffs on the
+ * turf, rings in the glass, a shiver in the mesh, dust off the net, and the small shake and
+ * hit-stop of a Smash. The by-three has its own module (`spectacle.ts`).
  *
- * Every mesh is built once and pooled; the per-frame paths (`setBall`, `update`)
- * write into existing buffers and allocate nothing.
+ * Every mesh is built once and pooled; the per-frame paths (`setBall`, `update`) write into
+ * existing buffers and allocate nothing.
  */
 import * as THREE from "three";
-import { COURT, type ContactEvent, type ShotEvent, type ShotKind, type Timing } from "@padel/shared";
+import {
+  BALL,
+  COURT,
+  cageTopAt,
+  leftCage,
+  surfaceAt,
+  type ContactEvent,
+  type ShotEvent,
+  type ShotKind,
+  type Timing,
+  type Vec3,
+} from "@padel/shared";
 import { PALETTE } from "./palette.js";
+import { PREMULTIPLIED, Particles, type Burst } from "./particles.js";
 import type { Quality } from "./quality.js";
+import { Spectacle } from "./spectacle.js";
+import { Trail, trailLook, type TrailLook } from "./trail.js";
+import { MARK_Y, turfMark, type TurfMark } from "./turfmark.js";
 
+const HALF_W = COURT.width / 2;
+const HALF_L = COURT.length / 2;
+
+/** The gauge under the hitter: an arc read left to right as early, perfect, late. */
 const ARC = {
-  inner: 0.7,
-  outer: 0.85,
-  spanDeg: 140,
-  fadeS: 0.6,
-  /** Height above the turf, with a polygon offset on top, so it wins over the lines. */
-  y: 0.02,
   /** One per player is enough; a fifth shot reuses the oldest. */
   pool: 4,
-  /** How much the arc grows while it fades. */
-  grow: 0.12,
+  fadeS: 0.75,
+  /** Where early and late sit on the arc (degrees from dead ahead). */
+  offDeg: 34,
+  /** The hitter's own gauge, and everyone else's. */
+  ownOpacity: 1,
+  othersOpacity: 0.5,
 } as const;
 
 const LABEL = {
-  /** World size of the label sprite (m). */
-  w: 1.2,
-  h: 0.4,
-  /** Label centre: just past the arc's outer edge, a little above the ground. */
-  ahead: 1.05,
-  y: 0.32,
-  font: "800 60px 'Arial Narrow', 'Helvetica Neue', Arial, sans-serif",
+  /** World size (m) of the word on the turf: tall, since the camera sees it at a slant. */
+  w: 0.92,
+  h: 0.5,
+  /** It sits beside the hitter's feet, this far (m) out: clear of the body, and of a lunge's leg. */
+  beside: 1.45,
+  /** Hitters further than this (m) from the centre line are out wide. */
+  wideM: 1.2,
+  font: "700 92px 'Barlow Condensed', 'Arial Narrow', sans-serif",
 } as const;
 
 const TIMING_TEXT: Record<Timing, string> = { perfect: "PERFECT", early: "EARLY", late: "LATE" };
 
-const TRAIL = {
-  points: 14,
-  fadeS: 0.35,
-  smashFadeS: 0.5,
-  /** After a Smash the trail is brighter and longer for this long. */
-  smashBoostS: 0.4,
-  /** Half-width (m) at the ball; it tapers to zero at the tail. */
-  halfWidth: 0.05,
-  smashHalfWidth: 0.075,
-  intensity: 0.9,
-  smashIntensity: 1.6,
-  /** A jump longer than this between frames is a teleport (new serve, held ball): restart the trail. */
-  teleportM: 2.5,
-} as const;
+const FLASH = { pool: 4, durS: 0.13 } as const;
+/** Size (m) of the flash at its peak, by Shot. */
+const FLASH_SIZE: Record<ShotKind, number> = { drive: 0.95, serve: 0.95, lob: 0.7, drop: 0.5, smash: 1.7 };
+const HALO = { pool: 3, durS: 0.26, toM: 1.15 } as const;
+const PUFF = { pool: 6, durS: 0.55 } as const;
+const SCUFF = { pool: 10, holdS: 5, fadeS: 3 } as const;
+const WALL = { pool: 4, glassS: 0.95, meshS: 0.6, sizeM: 3.2 } as const;
+const MARKER = { baseM: 0.2, perMetreM: 0.12, opacity: 0.55, fadePerMetre: 0.45 } as const;
 
-const FLASH = { durS: 0.12, fromM: 0.25, toM: 0.9, smashToM: 1.4, pool: 4, color: "#fff6c8" } as const;
-const PUFF = { durS: 0.45, fromM: 0.15, toM: 0.7, opacity: 0.45, y: 0.08, pool: 4, color: "#c9d3e6" } as const;
-const RIPPLE = {
-  durS: 0.5,
-  inner: 0.1,
-  outer: 0.16,
-  growTo: 4,
-  opacity: 0.7,
-  /** Drawn this far in front of the glass. */
-  offsetM: 0.03,
-  pool: 3,
-  color: "#cfe6ff",
-} as const;
-const MARKER = { baseM: 0.2, perMetreM: 0.12, opacity: 0.5, fadePerMetre: 0.5, y: 0.015 } as const;
-const SHAKE = { amplitude: 0.06, decayS: 0.25 } as const;
+/** Camera shake (m) at a Smash: a knock when it is ours, a nudge when it is not. */
+const SHAKE = { own: 0.05, others: 0.022, hot: 1.4, decayS: 0.24 } as const;
+/** Our own Smash holds the ball on the strings this long (s), then lets it catch up over `releaseS`. */
+const HIT_STOP = { holdS: 0.045, releaseS: 0.13 } as const;
 
-/** Colour of the Timing arc and its label. Pure. */
+const FELT = new THREE.Color(PALETTE.ball).lerp(new THREE.Color("#ffffff"), 0.35);
+const SAND = new THREE.Color(PALETTE.sand);
+/** Embers run pale: pure orange light on blue turf turns pink and teal. */
+const EMBER = new THREE.Color(PALETTE.timingEarly).lerp(new THREE.Color("#ffffff"), 0.3).multiplyScalar(1.4);
+const HOT_FLASH = new THREE.Color(PALETTE.timingEarly).lerp(new THREE.Color("#ffffff"), 0.6);
+const DUST = new THREE.Color("#dfe7ee");
+
+const FUZZ: Burst = { count: 9, vel: [0, 0.5, 0], spread: [1.6, 1.4, 1.6], radius: 0.05, life: [0.25, 0.7], size: [0.014, 0.034], grow: 1, gravity: 1.6, drag: 4.5, opacity: 0.8, glow: 0.2 };
+const GRAINS: Burst = { count: 16, vel: [0, 1.5, 0], spread: [1.2, 0.9, 1.2], radius: 0.05, life: [0.22, 0.55], size: [0.014, 0.036], grow: 1, gravity: 9.81, drag: 1.2, opacity: 0.85, glow: 0.05 };
+const NET_DUST: Burst = { count: 16, vel: [0, 0.2, 0], spread: [0.7, 0.6, 0.5], radius: 0.16, life: [0.4, 1], size: [0.02, 0.07], grow: 2, gravity: 0.8, drag: 3, opacity: 0.4, glow: 0.1 };
+const WALL_FUZZ: Burst = { ...FUZZ, count: 6, vel: [0, -0.1, 0], spread: [0.7, 0.7, 0.7], opacity: 0.6 };
+const SPARKS: Burst = { count: 1, vel: [0, 0.4, 0], spread: [1.1, 1.1, 1.1], radius: 0.1, life: [0.2, 0.5], size: [0.02, 0.04], grow: 0.4, gravity: 2.5, drag: 2, opacity: 1, glow: 0.4 };
+/** No Shot is this fast (m/s), even drawn across an uneven frame. */
+const MAX_BALL_MS = 90;
+/** A ball about to leave is at most this far (s) from the wall. */
+const MAX_EXIT_S = 0.4;
+/** A hot ball sheds an ember every this many metres. */
+const SPARK_EVERY_M = 0.32;
+
+/** Colour of the Timing gauge and its label. Pure. */
 export function timingArcColor(t: Timing): string {
   return t === "perfect" ? PALETTE.timingPerfect : t === "early" ? PALETTE.timingEarly : PALETTE.timingLate;
 }
 
-/** Opacity of a trail point `ageS` old: 1 → 0 over 0.35 s (0.5 s after a Smash). Pure. */
-export function trailOpacity(ageS: number, kind: ShotKind): number {
-  const life = kind === "smash" ? TRAIL.smashFadeS : TRAIL.fadeS;
-  return Math.min(1, Math.max(0, 1 - ageS / life));
+/**
+ * Where on screen the ball is drawn `ageS` after our Smash, as a share of the way from the racket
+ * (0) to where it really is (1): held, then released to catch up. Pure.
+ */
+export function hitStopShare(ageS: number): number {
+  const t = Math.min(1, Math.max(0, (ageS - HIT_STOP.holdS) / HIT_STOP.releaseS));
+  return 1 - (1 - t) * (1 - t);
+}
+
+const EXIT: Vec3 = { x: 0, y: 0, z: 0 };
+
+/** Where a ball at `p` moving at `v` clears the Cage: on along its way to the nearest wall it can reach, above the rail. Pure but for `out`. */
+export function exitPoint(p: Readonly<Vec3>, v: Readonly<Vec3>, out: Vec3): Vec3 {
+  const time = (at: number, speed: number, half: number) => (Math.abs(speed) < 0.5 ? Infinity : Math.max(0, (Math.sign(speed) * half - at) / speed));
+  const tx = time(p.x, v.x, HALF_W);
+  const tz = time(p.z, v.z, HALF_L);
+  const t = Math.min(tx, tz);
+  if (t <= MAX_EXIT_S) {
+    out.x = p.x + v.x * t;
+    out.y = p.y + v.y * t;
+    out.z = p.z + v.z * t;
+  } else {
+    // Hardly moving: straight out over the nearest wall.
+    const side = HALF_W - Math.abs(p.x) < HALF_L - Math.abs(p.z);
+    out.x = side ? Math.sign(p.x) * HALF_W : p.x;
+    out.y = p.y;
+    out.z = side ? p.z : Math.sign(p.z || 1) * HALF_L;
+  }
+  out.y = Math.max(out.y, cageTopAt(out.x, out.z) + BALL.radius);
+  return out;
+}
+
+/**
+ * Where the Timing word goes, as a distance (m) along x from the hitter: beside them, away from the
+ * ball, so neither it nor the body reaching for it covers the word. Out wide it goes toward the
+ * middle instead, past the ball if it is there: the wall and the score bug are on the other side. Pure.
+ */
+export function labelOffset(x: number, ballX: number): number {
+  const away = ballX > x ? -1 : 1;
+  const side = Math.abs(x) > LABEL.wideM ? -Math.sign(x) : away;
+  return side * (LABEL.beside + (side === away ? 0 : 0.7 * Math.abs(ballX - x)));
 }
 
 /** Canvas helpers return null where there is no DOM (tests). */
@@ -90,6 +148,7 @@ function makeCanvas(w: number, h: number): CanvasRenderingContext2D | null {
 function canvasTexture(ctx: CanvasRenderingContext2D): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(ctx.canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.anisotropy = 8;
   return tex;
 }
 
@@ -107,17 +166,14 @@ function softDiscTexture(): THREE.CanvasTexture | null {
 }
 
 function labelTexture(t: Timing): THREE.CanvasTexture | null {
-  const ctx = makeCanvas(256, 84);
+  const ctx = makeCanvas(368, 128);
   if (!ctx) return null;
   ctx.font = LABEL.font;
+  (ctx as CanvasRenderingContext2D & { letterSpacing: string }).letterSpacing = "4px";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.lineJoin = "round";
-  ctx.lineWidth = 10;
-  ctx.strokeStyle = "rgba(5,7,13,0.85)";
-  ctx.strokeText(TIMING_TEXT[t], 128, 44);
   ctx.fillStyle = timingArcColor(t);
-  ctx.fillText(TIMING_TEXT[t], 128, 44);
+  ctx.fillText(TIMING_TEXT[t], 184, 68);
   return canvasTexture(ctx);
 }
 
@@ -143,6 +199,10 @@ class Pool<T extends THREE.Object3D> {
     return i;
   }
 
+  clear(): void {
+    for (const it of this.items) it.visible = false;
+  }
+
   /** Age every live item and call `apply(i, t)` with t in [0, 1); items past their life are hidden. */
   update(dtSec: number, apply: (i: number, t: number) => void): void {
     for (let i = 0; i < this.items.length; i++) {
@@ -156,375 +216,555 @@ class Pool<T extends THREE.Object3D> {
   }
 }
 
-const TRAIL_VERTEX = /* glsl */ `
-attribute vec3 aDir;
-attribute float aSide;
-attribute float aTaper;
-attribute float aAlpha;
-uniform float uHalfWidth;
-varying float vAlpha;
+// ── Shaders ──────────────────────────────────────────────────────────────────
+
+const BILLBOARD_VERTEX = /* glsl */ `
+uniform float uSize;
+varying vec2 vP;
 void main() {
-  vec4 world = modelMatrix * vec4(position, 1.0);
-  // Widen across the direction of travel, facing the camera.
-  vec3 across = cross(aDir, cameraPosition - world.xyz);
-  float len = length(across);
-  if (len > 1e-6) world.xyz += across / len * aSide * uHalfWidth * aTaper;
-  vAlpha = aAlpha;
-  gl_Position = projectionMatrix * viewMatrix * world;
+  vP = position.xy * 2.0;
+  vec4 view = viewMatrix * vec4(modelMatrix[3].xyz, 1.0);
+  view.xy += position.xy * uSize;
+  gl_Position = projectionMatrix * view;
 }`;
 
-const TRAIL_FRAGMENT = /* glsl */ `
+/** The strike: a white-hot core and a few hair-thin rays, turned at random, gone in a blink. */
+const FLASH_FRAGMENT = /* glsl */ `
 uniform vec3 uColor;
-varying float vAlpha;
+uniform float uT;
+uniform float uTurn;
+uniform float uRays;
+varying vec2 vP;
 void main() {
-  gl_FragColor = vec4(uColor * vAlpha, vAlpha);
+  float r = length(vP);
+  float ang = atan(vP.y, vP.x) + uTurn;
+  float fade = (1.0 - uT) * (1.0 - uT);
+  float core = exp(-r * r * mix(38.0, 90.0, uT)) * mix(0.55, 2.2, uRays);
+  float halo = exp(-r * 6.5) * mix(0.2, 0.4, uRays);
+  // Seven uneven rays.
+  float k = ang * 3.5;
+  float ray = pow(abs(cos(k)), 60.0) * (0.55 + 0.45 * sin(floor(k / 3.14159 + 0.5) * 2.3 + uTurn * 3.0));
+  float reach = smoothstep(0.98, 0.1, r / (0.45 + 0.55 * uT));
+  float a = (core + halo + ray * reach * uRays) * fade * smoothstep(1.0, 0.8, r);
+  // Covers a little of what is behind it, so its colour does not mix with the turf's.
+  gl_FragColor = vec4(mix(uColor, vec3(1.0), clamp(core, 0.0, 1.0)) * a * 1.4, min(a, 1.0) * 0.6);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }`;
 
-/** Tapered, camera-facing ribbon through the last TRAIL.points ball positions. */
-class Trail {
-  readonly mesh: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
-  /** Sample 0 is always the ball; 1.. are older samples, newest first. */
-  private pts = new Float32Array(TRAIL.points * 3);
-  private stamps = new Float64Array(TRAIL.points);
-  private pos: THREE.BufferAttribute;
-  private dir: THREE.BufferAttribute;
-  private alpha: THREE.BufferAttribute;
-  private started = false;
+/** The sweet spot: one clean ring snapping outward, thinning as it goes. */
+const HALO_FRAGMENT = /* glsl */ `
+uniform vec3 uColor;
+uniform float uT;
+varying vec2 vP;
+void main() {
+  float r = length(vP);
+  float front = 0.12 + 0.8 * (1.0 - pow(1.0 - uT, 4.0));
+  float w = mix(0.05, 0.012, uT);
+  float a = exp(-pow((r - front) / w, 2.0)) * (1.0 - uT) * 1.2;
+  a += exp(-pow((r - front * 0.72) / (w * 0.7), 2.0)) * (1.0 - uT) * (1.0 - uT) * 0.45;
+  gl_FragColor = vec4(uColor * a, a * 0.1);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
 
-  constructor() {
-    const n = TRAIL.points;
-    const g = new THREE.BufferGeometry();
-    this.pos = new THREE.BufferAttribute(new Float32Array(n * 2 * 3), 3);
-    this.dir = new THREE.BufferAttribute(new Float32Array(n * 2 * 3), 3);
-    this.alpha = new THREE.BufferAttribute(new Float32Array(n * 2), 1);
-    this.pos.setUsage(THREE.DynamicDrawUsage);
-    this.dir.setUsage(THREE.DynamicDrawUsage);
-    this.alpha.setUsage(THREE.DynamicDrawUsage);
-    const side = new Float32Array(n * 2);
-    const taper = new Float32Array(n * 2);
-    for (let i = 0; i < n; i++) {
-      side[i * 2] = -1;
-      side[i * 2 + 1] = 1;
-      taper[i * 2] = taper[i * 2 + 1] = 1 - i / (n - 1);
-    }
-    const index: number[] = [];
-    for (let i = 0; i < n - 1; i++) {
-      const a = i * 2;
-      index.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
-    }
-    g.setAttribute("position", this.pos);
-    g.setAttribute("aDir", this.dir);
-    g.setAttribute("aAlpha", this.alpha);
-    g.setAttribute("aSide", new THREE.BufferAttribute(side, 1));
-    g.setAttribute("aTaper", new THREE.BufferAttribute(taper, 1));
-    g.setIndex(index);
-    const material = new THREE.ShaderMaterial({
-      vertexShader: TRAIL_VERTEX,
-      fragmentShader: TRAIL_FRAGMENT,
-      uniforms: {
-        uColor: { value: new THREE.Color(PALETTE.ball) },
-        uHalfWidth: { value: TRAIL.halfWidth },
-      },
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      side: THREE.DoubleSide,
-    });
-    this.mesh = new THREE.Mesh(g, material);
-    this.mesh.name = "ball-trail";
-    // The vertices move every frame; the bounding sphere would always be stale.
-    this.mesh.frustumCulled = false;
-    this.mesh.visible = false;
-  }
+const WALL_VERTEX = /* glsl */ `
+varying vec2 vM;
+void main() {
+  vM = position.xy;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
 
-  /** Record the ball at `now`; older samples are kept every `fadeS / (points - 1)` seconds. */
-  sample(x: number, y: number, z: number, now: number, fadeS: number): void {
-    const p = this.pts;
-    const jump = Math.hypot(x - p[0]!, y - p[1]!, z - p[2]!);
-    if (!this.started || jump > TRAIL.teleportM) {
-      for (let i = 0; i < TRAIL.points; i++) {
-        p[i * 3] = x;
-        p[i * 3 + 1] = y;
-        p[i * 3 + 2] = z;
-        this.stamps[i] = now;
-      }
-      this.started = true;
-      this.mesh.visible = true;
-      return;
+/**
+ * A hit on the cage. Glass: rings run out through the pane from a bright bruise, and the felt
+ * leaves its print. Mesh: the wires around the hit catch the light one after another.
+ */
+const WALL_FRAGMENT = /* glsl */ `
+uniform float uAge;
+uniform float uStrength;
+uniform float uMesh;
+uniform vec4 uBounds; // the panel's extent around the hit, in metres: left, right, bottom, top
+varying vec2 vM;
+void main() {
+  if (vM.x < uBounds.x || vM.x > uBounds.y || vM.y < uBounds.z || vM.y > uBounds.w) discard;
+  float r = length(vM);
+  float a;
+  vec3 col;
+  if (uMesh < 0.5) {
+    float front = uAge * 5.2;
+    float rings = 0.0;
+    for (int i = 0; i < 3; i++) {
+      float fi = float(i);
+      float w = 0.018 + 0.02 * fi + uAge * 0.05;
+      rings += exp(-pow((r - front + fi * 0.19) / w, 2.0)) * (1.0 - fi * 0.3);
     }
-    if (now - this.stamps[1]! >= fadeS / (TRAIL.points - 1)) {
-      p.copyWithin(6, 3, (TRAIL.points - 1) * 3);
-      this.stamps.copyWithin(2, 1, TRAIL.points - 1);
-      p[3] = x;
-      p[4] = y;
-      p[5] = z;
-      this.stamps[1] = now;
-    }
-    p[0] = x;
-    p[1] = y;
-    p[2] = z;
-    this.stamps[0] = now;
+    rings *= exp(-uAge * 5.0) * exp(-r * 0.9);
+    float print_ = smoothstep(0.085, 0.05, r) * (0.55 + 0.45 * sin(vM.x * 260.0) * sin(vM.y * 210.0));
+    float bruise = exp(-r * r * 90.0) * exp(-uAge * 16.0) * 0.6;
+    a = rings * 0.75 + bruise + print_ * 0.4 * (1.0 - uAge / ${WALL.glassS.toFixed(2)});
+    col = vec3(0.86, 0.95, 1.0);
+  } else {
+    // The 5 cm weave, displaced as it shivers.
+    vec2 q = vM + vec2(sin(vM.y * 21.0 - uAge * 95.0), cos(vM.x * 24.0 - uAge * 88.0)) * 0.012 * exp(-uAge * 7.0);
+    vec2 g = abs(fract(q / 0.05) - 0.5);
+    vec2 fw = fwidth(q / 0.05);
+    float wire = max(1.0 - smoothstep(0.09, 0.09 + fw.x * 1.5, g.x), 1.0 - smoothstep(0.09, 0.09 + fw.y * 1.5, g.y));
+    wire = mix(wire, 0.35, smoothstep(0.35, 0.9, max(fw.x, fw.y)));
+    float front = uAge * 4.5;
+    float wave = exp(-pow((r - front) / 0.16, 2.0)) + 0.6 * exp(-r * 3.4) * (0.5 + 0.5 * sin(uAge * 80.0));
+    a = wire * wave * exp(-uAge * 5.0) * exp(-r * 0.7) * 1.0 + exp(-r * r * 90.0) * exp(-uAge * 20.0) * 0.5;
+    col = vec3(0.95, 0.97, 1.0);
   }
+  a *= uStrength;
+  if (a < 0.003) discard;
+  gl_FragColor = vec4(col * a, a * 0.25);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}`;
 
-  /** Forget the ball: hidden until the next sample starts a fresh trail. */
-  reset(): void {
-    this.started = false;
-    this.mesh.visible = false;
-  }
+const ARC_BODY = /* glsl */ `
+  float r = length(vM);
+  float deg = degrees(atan(-vM.x, vM.y)); // positive to the player's right
+  // The scale: a hairline with a tick dead ahead.
+  float in_ = 1.0 - smoothstep(56.0, 60.0, abs(deg));
+  float scale = line(r - uR, 0.02) * in_ * 0.4;
+  scale = max(scale, line(vM.x, 0.02) * step(0.0, vM.y) * step(abs(r - uR), 0.07) * 0.5);
+  // The mark, sweeping open from where the swing met the ball.
+  float d = abs(deg - uAt);
+  float bar = line(r - uR, 0.085) * (1.0 - smoothstep(uSpan - 1.5, uSpan, d));
+  col = mix(vec3(1.0), uColor, step(scale, bar));
+  a = max(scale, bar);
+  a = max(a, line(r - uEcho, 0.022) * uEchoA * in_);
+  col = mix(col, uColor, step(0.01, uEchoA));`;
 
-  /** Rebuild the ribbon's vertices for `now`. */
-  update(now: number, kind: ShotKind, intensity: number, halfWidth: number): void {
-    if (!this.started) return;
-    const n = TRAIL.points;
-    const p = this.pts;
-    const pos = this.pos.array as Float32Array;
-    const dir = this.dir.array as Float32Array;
-    const alpha = this.alpha.array as Float32Array;
-    for (let i = 0; i < n; i++) {
-      const prev = Math.max(0, i - 1) * 3;
-      const next = Math.min(n - 1, i + 1) * 3;
-      const dx = p[prev]! - p[next]!;
-      const dy = p[prev + 1]! - p[next + 1]!;
-      const dz = p[prev + 2]! - p[next + 2]!;
-      const a = trailOpacity(now - this.stamps[i]!, kind) * intensity;
-      for (let s = 0; s < 2; s++) {
-        const v = i * 2 + s;
-        pos[v * 3] = p[i * 3]!;
-        pos[v * 3 + 1] = p[i * 3 + 1]!;
-        pos[v * 3 + 2] = p[i * 3 + 2]!;
-        dir[v * 3] = dx;
-        dir[v * 3 + 1] = dy;
-        dir[v * 3 + 2] = dz;
-        alpha[v] = a;
-      }
-    }
-    this.pos.needsUpdate = true;
-    this.dir.needsUpdate = true;
-    this.alpha.needsUpdate = true;
-    this.mesh.material.uniforms.uHalfWidth!.value = halfWidth;
-  }
+type ShaderMesh = THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+
+function billboard(name: string, fragmentShader: string, uniforms: Record<string, THREE.IUniform>): ShaderMesh {
+  const m = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 1),
+    new THREE.ShaderMaterial({ vertexShader: BILLBOARD_VERTEX, fragmentShader, uniforms: { uSize: { value: 1 }, uT: { value: 0 }, ...uniforms }, ...PREMULTIPLIED }),
+  );
+  m.name = name;
+  m.frustumCulled = false;
+  m.renderOrder = 5;
+  return m;
+}
+
+/** How a frame's effects feed back into the camera. */
+export interface FeedbackFrame {
+  /** Camera shake amplitude (m). */
+  shake: number;
 }
 
 export class Feedback {
+  /** Called as a by-three leaves the Cage. */
+  onByThree: (() => void) | null = null;
+
   private time = 0;
   private shakeAge = Infinity;
-  private smashUntil = -Infinity;
-  private out = { shake: 0 };
+  private shakeSize = 0;
+  private out: FeedbackFrame = { shake: 0 };
+  private reduced = false;
+
+  // The ball as drawn: where, how fast, and what it last did.
+  private ball = new THREE.Vector3();
+  private vel = new THREE.Vector3();
+  private seen = false;
+  private sampledAt = 0;
+  private hot = false;
+  private sparkIn = 0;
+  private lastKind: ShotKind = "drive";
+  /** z-sign of the half the last Shot was struck from. */
+  private lastSide = 0;
+  /** The last Shot has bounced where it should. */
+  private bouncedFar = false;
+  /** Out of the Cage by three: the ball blazes on until it is moved. */
+  private gone = false;
+  /** The umpire called it by three: it leaves now, seen or not. */
+  private called = false;
+  /** This point's by-three has been shown. */
+  private shown = false;
+  private holdAge = Infinity;
+  private holdAt = new THREE.Vector3();
+  private look: TrailLook = { fadeS: 0.2, halfWidth: 0.05, opacity: 0, heat: 0 };
 
   private trail = new Trail();
+  private particles = new Particles(420);
+  readonly spectacle: Spectacle;
   private marker: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>;
-  private arcs: Pool<THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>>;
-  private labels: Pool<THREE.Sprite>;
+  private arcs: Pool<TurfMark>;
+  private arcTiming: Timing[];
+  private arcOpacity: number[];
+  /** Who each label walks along with, and on which side (m, world x). */
+  private labelAt: { at: { x: number; z: number }; dx: number }[] = [];
+  private held = false;
+  private labels: Pool<THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>>;
   private labelTextures: Record<Timing, THREE.CanvasTexture | null>;
-  private flashes: Pool<THREE.Sprite>;
-  /** Final size of each flash (a Smash flashes bigger). */
+  private flashes: Pool<ShaderMesh>;
+  /** Peak size of each flash. */
   private flashTo: number[];
+  private halos: Pool<ShaderMesh>;
   private puffs: Pool<THREE.Sprite>;
-  private ripples: Pool<THREE.Mesh<THREE.RingGeometry, THREE.MeshBasicMaterial>>;
+  private puffTo: number[];
+  private scuffs: Pool<THREE.Mesh<THREE.PlaneGeometry, THREE.MeshBasicMaterial>>;
+  private walls: Pool<ShaderMesh>;
+  private wallDur: number[];
+  private readonly pools: readonly Pool<THREE.Object3D>[];
 
   /** Every effect is cheap enough for both levels (the ground marker in particular stays on "low"). */
   constructor(scene: THREE.Scene, _quality: Quality) {
     const disc = softDiscTexture();
-
-    scene.add(this.trail.mesh);
+    scene.add(this.trail.mesh, this.particles.points);
+    this.spectacle = new Spectacle(scene, this.particles);
 
     this.marker = new THREE.Mesh(
       new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
-      new THREE.MeshBasicMaterial({
-        color: 0x000000,
-        map: disc,
-        transparent: true,
-        depthWrite: false,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-      }),
+      new THREE.MeshBasicMaterial({ color: 0x000000, map: disc, transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1 }),
     );
     this.marker.name = "ball-marker";
     this.marker.visible = false;
     scene.add(this.marker);
 
-    // Flat on the ground, the arc centred on local +z (turned toward the net per shot).
-    const arcGeo = new THREE.RingGeometry(
-      ARC.inner,
-      ARC.outer,
-      24,
-      1,
-      (-ARC.spanDeg / 2) * THREE.MathUtils.DEG2RAD,
-      ARC.spanDeg * THREE.MathUtils.DEG2RAD,
-    )
-      .rotateX(-Math.PI / 2)
-      .rotateY(-Math.PI / 2);
     this.arcs = new Pool(
       Array.from({ length: ARC.pool }, () => {
-        const m = new THREE.Mesh(
-          arcGeo,
-          new THREE.MeshBasicMaterial({
-            transparent: true,
-            depthWrite: false,
-            side: THREE.DoubleSide,
-            toneMapped: false,
-            polygonOffset: true,
-            polygonOffsetFactor: -2,
-          }),
+        const m = turfMark(
+          "timing-arc",
+          3.2,
+          MARK_Y.arc,
+          { uColor: { value: new THREE.Color() }, uR: { value: 0.95 }, uAt: { value: 0 }, uSpan: { value: 0 }, uEcho: { value: 1 }, uEchoA: { value: 0 } },
+          "uniform vec3 uColor;\nuniform float uR;\nuniform float uAt;\nuniform float uSpan;\nuniform float uEcho;\nuniform float uEchoA;",
+          ARC_BODY,
+          0.4,
         );
-        m.name = "timing-arc";
         return m;
       }),
     );
+    this.arcTiming = this.arcs.items.map(() => "perfect");
+    this.arcOpacity = this.arcs.items.map(() => 1);
 
     this.labelTextures = { perfect: labelTexture("perfect"), early: labelTexture("early"), late: labelTexture("late") };
+    const labelGeo = new THREE.PlaneGeometry(LABEL.w, LABEL.h).rotateX(-Math.PI / 2).rotateY(Math.PI);
     this.labels = new Pool(
-      Array.from({ length: ARC.pool }, () => {
-        const s = new THREE.Sprite(
-          new THREE.SpriteMaterial({ transparent: true, depthWrite: false, toneMapped: false }),
+      Array.from({ length: 2 }, () => {
+        const m = new THREE.Mesh(
+          labelGeo,
+          new THREE.MeshBasicMaterial({ transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, toneMapped: false }),
         );
-        s.name = "timing-label";
-        s.scale.set(LABEL.w, LABEL.h, 1);
-        return s;
+        m.name = "timing-label";
+        m.renderOrder = 2;
+        return m;
       }),
     );
 
     this.flashes = new Pool(
-      Array.from({ length: FLASH.pool }, () => {
-        const s = new THREE.Sprite(
-          new THREE.SpriteMaterial({
-            map: disc,
-            color: FLASH.color,
-            transparent: true,
-            depthWrite: false,
-            blending: THREE.AdditiveBlending,
-          }),
-        );
-        s.name = "impact-flash";
-        return s;
-      }),
+      Array.from({ length: FLASH.pool }, () =>
+        billboard("impact-flash", FLASH_FRAGMENT, { uColor: { value: new THREE.Color() }, uTurn: { value: 0 }, uRays: { value: 1 } }),
+      ),
     );
-    this.flashTo = this.flashes.items.map(() => FLASH.toM);
+    this.flashTo = this.flashes.items.map(() => 1);
+    this.halos = new Pool(
+      Array.from({ length: HALO.pool }, () => billboard("perfect-halo", HALO_FRAGMENT, { uColor: { value: new THREE.Color(PALETTE.timingPerfect).lerp(new THREE.Color("#ffffff"), 0.35).multiplyScalar(1.5) } })),
+    );
 
     this.puffs = new Pool(
       Array.from({ length: PUFF.pool }, () => {
-        const s = new THREE.Sprite(
-          new THREE.SpriteMaterial({ map: disc, color: PUFF.color, transparent: true, depthWrite: false }),
-        );
+        const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: disc, color: SAND, transparent: true, depthWrite: false }));
         s.name = "dust-puff";
         return s;
       }),
     );
+    this.puffTo = this.puffs.items.map(() => 1);
 
-    const rippleGeo = new THREE.RingGeometry(RIPPLE.inner, RIPPLE.outer, 32);
-    this.ripples = new Pool(
-      Array.from({ length: RIPPLE.pool }, () => {
+    const scuffGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+    this.scuffs = new Pool(
+      Array.from({ length: SCUFF.pool }, () => {
+        // Sand knocked aside: the darker pile shows for a while.
         const m = new THREE.Mesh(
-          rippleGeo,
-          new THREE.MeshBasicMaterial({
-            color: RIPPLE.color,
-            transparent: true,
-            depthWrite: false,
-            side: THREE.DoubleSide,
-            blending: THREE.AdditiveBlending,
-          }),
+          scuffGeo,
+          new THREE.MeshBasicMaterial({ map: disc, color: "#0c2c4f", transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1 }),
         );
-        m.name = "glass-ripple";
+        m.name = "turf-scuff";
+        m.position.y = MARK_Y.scuff;
         return m;
       }),
     );
 
-    for (const pool of [this.arcs, this.labels, this.flashes, this.puffs, this.ripples]) {
+    this.walls = new Pool(
+      Array.from({ length: WALL.pool }, () => {
+        const m = new THREE.Mesh(
+          new THREE.PlaneGeometry(WALL.sizeM, WALL.sizeM),
+          new THREE.ShaderMaterial({
+            vertexShader: WALL_VERTEX,
+            fragmentShader: WALL_FRAGMENT,
+            uniforms: { uAge: { value: 0 }, uStrength: { value: 1 }, uMesh: { value: 0 }, uBounds: { value: new THREE.Vector4() } },
+            side: THREE.DoubleSide,
+            ...PREMULTIPLIED,
+          }),
+        );
+        m.name = "cage-ripple";
+        m.renderOrder = 3;
+        return m;
+      }),
+    );
+    this.wallDur = this.walls.items.map(() => 1);
+
+    this.pools = [this.arcs, this.labels, this.flashes, this.halos, this.puffs, this.scuffs, this.walls];
+    for (const pool of this.pools) {
       for (const it of pool.items) scene.add(it);
     }
   }
 
-  /** A shot: impact flash at the ball, Timing arc under the hitter, and for a Smash a brighter trail and a camera shake. */
-  shot(e: ShotEvent, hitterPos: { x: number; z: number }): void {
-    // Toward the net from the hitter's half.
-    const facing = hitterPos.z < 0 ? 1 : -1;
-
-    const a = this.arcs.spawn(ARC.fadeS);
-    const arc = this.arcs.items[a]!;
-    arc.position.set(hitterPos.x, ARC.y, hitterPos.z);
-    arc.rotation.y = facing > 0 ? 0 : Math.PI;
-    arc.material.color.set(timingArcColor(e.timing));
-
-    const l = this.labels.spawn(ARC.fadeS);
-    const label = this.labels.items[l]!;
-    label.position.set(hitterPos.x, LABEL.y, hitterPos.z + facing * LABEL.ahead);
-    const tex = this.labelTextures[e.timing];
-    if (label.material.map !== tex) {
-      label.material.map = tex;
-      label.material.needsUpdate = true;
-    }
-
-    const f = this.flashes.spawn(FLASH.durS);
-    this.flashes.items[f]!.position.set(e.pos.x, e.pos.y, e.pos.z);
-    this.flashTo[f] = e.kind === "smash" ? FLASH.smashToM : FLASH.toM;
-
-    if (e.kind === "smash") {
-      this.smashUntil = this.time + TRAIL.smashBoostS;
-      this.shakeAge = 0;
-    }
+  /** Reduced motion: no shake, no hit-stop, no camera flashes. */
+  setReducedMotion(on: boolean): void {
+    this.reduced = on;
+    this.spectacle.setReducedMotion(on);
   }
 
-  /** The ball touching a surface: a dust puff on the floor, a ripple on the glass. */
-  contact(e: ContactEvent): void {
-    if (e.surface === "floor") {
-      const i = this.puffs.spawn(PUFF.durS);
-      this.puffs.items[i]!.position.set(e.pos.x, PUFF.y, e.pos.z);
-    } else if (e.surface === "glass") {
-      const i = this.ripples.spawn(RIPPLE.durS);
-      const r = this.ripples.items[i]!;
-      // Back glass if the ball is nearer the end wall than the side wall.
-      const toBack = COURT.length / 2 - Math.abs(e.pos.z);
-      const toSide = COURT.width / 2 - Math.abs(e.pos.x);
-      if (toBack <= toSide) {
-        r.rotation.set(0, 0, 0);
-        r.position.set(e.pos.x, e.pos.y, Math.sign(e.pos.z) * (COURT.length / 2 - RIPPLE.offsetM));
-      } else {
-        r.rotation.set(0, Math.PI / 2, 0);
-        r.position.set(Math.sign(e.pos.x) * (COURT.width / 2 - RIPPLE.offsetM), e.pos.y, e.pos.z);
+  /** A Shot: flash and felt at the ball, the Timing gauge under the hitter, and the weight of a Smash. `own`: the local player struck it. */
+  shot(e: ShotEvent, hitterPos: { x: number; z: number }, own = false): void {
+    const facing = hitterPos.z < 0 ? 1 : -1;
+    const perfect = e.timing === "perfect";
+    const smash = e.kind === "smash";
+    const hot = e.hot === true;
+    this.lastKind = e.kind;
+    this.lastSide = -facing;
+    this.bouncedFar = false;
+    this.gone = this.called = this.shown = false;
+    this.hot = hot;
+
+    this.gauge(e.timing, hitterPos, facing, own ? e.pos.x : null);
+
+    const f = this.flashes.spawn(smash || hot ? FLASH.durS * 1.4 : FLASH.durS);
+    const flash = this.flashes.items[f]!;
+    flash.position.set(e.pos.x, e.pos.y, e.pos.z);
+    flash.material.uniforms.uTurn!.value = Math.random() * Math.PI * 2;
+    // Off the sweet spot there is a dull glow and no rays.
+    flash.material.uniforms.uRays!.value = perfect ? 1 : 0.1;
+    (flash.material.uniforms.uColor!.value as THREE.Color).copy(hot ? HOT_FLASH : FELT);
+    this.flashTo[f] = FLASH_SIZE[e.kind] * (perfect ? 1 : 0.65) * (hot ? 1.25 : 1);
+    if (perfect) {
+      const h = this.halos.spawn(HALO.durS);
+      this.halos.items[h]!.position.copy(flash.position);
+    }
+
+    // Felt knocked loose, carried along by the ball.
+    const kick = Math.min(1, (e.speed ?? 12) / 22);
+    this.throwBurst(FUZZ, e.pos.x, e.pos.y, e.pos.z, FELT, smash ? 2.2 : 0.7 + kick * 0.6, 0, 0, facing * 2.2 * kick);
+    if (hot) this.throwBurst(SPARKS, e.pos.x, e.pos.y, e.pos.z, EMBER, 14, 0, 0.6, facing * 2.5);
+
+    if (smash) {
+      this.shakeAge = 0;
+      this.shakeSize = (own ? SHAKE.own : SHAKE.others) * (hot ? SHAKE.hot : 1);
+      if (own && !this.reduced) {
+        this.holdAge = 0;
+        this.holdAt.set(e.pos.x, e.pos.y, e.pos.z);
       }
     }
   }
 
-  /** The rendered ball position this frame: feeds the trail and the ground marker. */
+  private gauge(timing: Timing, at: { x: number; z: number }, facing: number, ballX: number | null): void {
+    const own = ballX !== null;
+    const yaw = facing > 0 ? 0 : Math.PI;
+    const a = this.arcs.spawn(ARC.fadeS);
+    const arc = this.arcs.items[a]!;
+    arc.position.set(at.x, MARK_Y.arc, at.z);
+    arc.rotation.y = yaw;
+    this.arcTiming[a] = timing;
+    this.arcOpacity[a] = own ? ARC.ownOpacity : ARC.othersOpacity;
+    const u = arc.material.uniforms;
+    (u.uColor!.value as THREE.Color).set(timingArcColor(timing));
+    const off = timing === "perfect" ? 0 : timing === "early" ? -ARC.offDeg : ARC.offDeg;
+    u.uAt!.value = off;
+    this.sweepArc(a, 0);
+    if (!own) return;
+
+    const l = this.labels.spawn(ARC.fadeS);
+    const label = this.labels.items[l]!;
+    this.labelAt[l] = { at, dx: labelOffset(at.x, ballX) };
+    this.fadeLabel(l, 0);
+    label.rotation.y = yaw;
+    const tex = this.labelTextures[timing];
+    if (label.material.map !== tex) {
+      label.material.map = tex;
+      label.material.needsUpdate = true;
+    }
+  }
+
+  /** The ball touching a surface. */
+  contact(e: ContactEvent): void {
+    const hit = Math.min(1, Math.max(0.15, (e.speed ?? 8) / 20));
+    const { x, y, z } = e.pos;
+    if (e.surface === "floor") {
+      if (Math.sign(z) === -this.lastSide) this.bouncedFar = true;
+      const i = this.puffs.spawn(PUFF.durS * (0.7 + 0.5 * hit));
+      const puff = this.puffs.items[i]!;
+      puff.position.set(x + this.vel.x * 0.012, 0.07, z + this.vel.z * 0.012);
+      this.puffTo[i] = 0.45 + 0.75 * hit;
+      this.throwBurst(GRAINS, x, 0.02, z, SAND, 0.4 + hit, this.vel.x * 0.12, hit * 0.9, this.vel.z * 0.12);
+      const s = this.scuffs.spawn(SCUFF.holdS + SCUFF.fadeS);
+      const scuff = this.scuffs.items[s]!;
+      scuff.position.set(x, MARK_Y.scuff, z);
+      // Longer the flatter the ball came in.
+      const flat = Math.hypot(this.vel.x, this.vel.z) / (Math.abs(this.vel.y) + 4);
+      scuff.rotation.y = Math.atan2(this.vel.x, this.vel.z);
+      scuff.scale.set(0.15 + 0.05 * hit, 1, 0.17 + 0.16 * Math.min(2, flat) * (0.5 + hit));
+    } else if (e.surface === "net") {
+      this.throwBurst(NET_DUST, x, y, z, DUST, 0.5 + hit, 0, 0, 0);
+    } else {
+      this.wallHit(e.pos, hit, e.surface === "fence");
+      this.throwBurst(WALL_FUZZ, x, y, z, FELT, 0.5 + hit, 0, 0, 0);
+    }
+  }
+
+  private wallHit(p: Vec3, hit: number, mesh: boolean): void {
+    // The back wall if the ball is nearer the end than the side.
+    const back = HALF_L - Math.abs(p.z) <= HALF_W - Math.abs(p.x);
+    const dur = mesh ? WALL.meshS : WALL.glassS;
+    const i = this.walls.spawn(dur);
+    this.wallDur[i] = dur;
+    const w = this.walls.items[i]!;
+    const inset = mesh ? 0.02 : 0.025;
+    const bx = Math.sign(p.x) * (HALF_W - inset);
+    const bz = Math.sign(p.z) * (HALF_L - inset);
+    w.rotation.set(0, back ? 0 : Math.PI / 2, 0);
+    w.position.set(back ? p.x : bx, p.y, back ? bz : p.z);
+    const u = w.material.uniforms;
+    u.uStrength!.value = 0.35 + 0.65 * hit;
+    u.uMesh!.value = mesh ? 1 : 0;
+    // Keep the ripple inside its own material: up to where the glass ends, or from there up.
+    let top = 0;
+    let bottom = 0;
+    if (mesh) {
+      top = cageTopAt(p.x, p.z);
+      bottom = p.y;
+      while (bottom > 0 && surfaceAt(p.x, bottom - 0.05, p.z) === "mesh") bottom -= 0.05;
+    } else {
+      top = p.y;
+      while (top < COURT.wallHeight && surfaceAt(p.x, top + 0.05, p.z) === "glass") top += 0.05;
+    }
+    const half = back ? HALF_W : HALF_L;
+    // Local +x is world +x on a back wall and world −z on a side wall.
+    const along = back ? p.x : -p.z;
+    (u.uBounds!.value as THREE.Vector4).set(-half - along, half - along, bottom - p.y, top - p.y);
+  }
+
+  /** `b` with its count scaled and a push added, without a new object per hit. */
+  private throwBurst(b: Burst, x: number, y: number, z: number, color: THREE.Color, count: number, px: number, py: number, pz: number): void {
+    const vel = SCRATCH.vel;
+    vel[0] = b.vel[0] + px;
+    vel[1] = b.vel[1] + py;
+    vel[2] = b.vel[2] + pz;
+    Object.assign(SCRATCH, b, { vel, count: Math.max(1, Math.round(b.count * count)) });
+    this.particles.burst(SCRATCH, x, y, z, color);
+  }
+
+  /** Where to draw the ball this frame: where it is, except for the blink our own Smash holds it on the strings. */
+  drawAt(x: number, y: number, z: number, out: THREE.Vector3): THREE.Vector3 {
+    out.set(x, y, z);
+    if (this.holdAge < HIT_STOP.holdS + HIT_STOP.releaseS) {
+      if (out.distanceToSquared(this.holdAt) < 64) out.lerpVectors(this.holdAt, out, hitStopShare(this.holdAge));
+      else this.holdAge = Infinity;
+    }
+    return out;
+  }
+
+  /** The rendered ball position this frame: feeds the trail, the ground marker and the by-three. */
   setBall(x: number, y: number, z: number): void {
-    const smash = this.time < this.smashUntil;
-    this.trail.sample(x, y, z, this.time, smash ? TRAIL.smashFadeS : TRAIL.fadeS);
-    const h = Math.max(0, y);
-    this.marker.visible = true;
-    this.marker.position.set(x, MARKER.y, z);
+    const { ball, vel } = this;
+    const dt = this.time - this.sampledAt;
+    const moved = Math.hypot(x - ball.x, y - ball.y, z - ball.z);
+    // Faster than any Shot (bar our own Smash catching up): it was moved, not struck.
+    const jumped = moved > 2.5 || (dt > 0 && moved / dt > MAX_BALL_MS && this.holdAge > 0.3);
+    // The ball was taken away before a frame showed it outside: it left from where it last was.
+    if (jumped && this.called) this.byThreeDue();
+    if (this.held || !this.seen || jumped) {
+      this.trail.reset();
+      vel.set(0, 0, 0);
+      if (this.seen) this.hot = this.gone = false; // a new ball
+    } else if (dt > 0) {
+      const k = 1 - Math.exp(-dt / 0.03);
+      vel.x += ((x - ball.x) / dt - vel.x) * k;
+      vel.y += ((y - ball.y) / dt - vel.y) * k;
+      vel.z += ((z - ball.z) / dt - vel.z) * k;
+    }
+    this.sampledAt = this.time;
+    ball.set(x, y, z);
+    this.seen = true;
+    trailLook(vel.length(), this.hot || this.gone, this.look);
+    if (!this.held) this.trail.sample(x, y, z, this.time, this.look.fadeS);
+
+    if ((this.hot || this.gone) && !this.reduced) {
+      this.sparkIn -= moved;
+      if (this.sparkIn <= 0) {
+        this.sparkIn = SPARK_EVERY_M;
+        this.throwBurst(SPARKS, x, y, z, EMBER, 1, vel.x * 0.12, 0, vel.z * 0.12);
+      }
+    }
+    if (this.lastKind === "smash" && this.bouncedFar && leftCage(ball)) this.leave(ball);
+
+    const h = Math.max(0, y - BALL.radius);
+    const inside = Math.abs(x) < HALF_W && Math.abs(z) < HALF_L;
+    this.marker.visible = inside;
+    this.marker.position.set(x, MARK_Y.ball, z);
     this.marker.scale.setScalar(MARKER.baseM + MARKER.perMetreM * h);
     this.marker.material.opacity = MARKER.opacity / (1 + MARKER.fadePerMetre * h);
   }
 
-  /** Clear the ball trail and the ground marker until the ball is seen again. */
-  reset(): void {
-    this.trail.reset();
-    this.marker.visible = false;
-    this.smashUntil = -Infinity;
+  /** The ball is in the server's hand, or on its way there: no trail. */
+  setHeld(on: boolean): void {
+    this.held = on;
   }
 
-  /** Advance every effect; returns the camera shake amplitude (m) for this frame. */
-  update(dtSec: number): { shake: number } {
+  /** The point was called by three: watch for the ball leaving. Safe to repeat. */
+  expectByThree(): void {
+    this.called = true;
+  }
+
+  /** The ball must be out by now: if no frame showed it, it leaves from where it was heading. */
+  byThreeDue(): void {
+    if (this.seen && !this.shown) this.leave(exitPoint(this.ball, this.vel, EXIT));
+  }
+
+  /** Once per point (and once more in its replay). */
+  private leave(at: Readonly<Vec3>): void {
+    if (this.shown) return;
+    this.shown = this.gone = true;
+    // On the rail it cleared: a high ball is already above the Player cam's frame.
+    this.spectacle.byThree(at.x, Math.min(at.y, cageTopAt(at.x, at.z) + 0.4), at.z);
+    this.shakeAge = 0;
+    this.shakeSize = SHAKE.own;
+    this.onByThree?.();
+  }
+
+  /** The picture cuts (a replay starts or ends, a new welcome): nothing of the last one stays, and the ball starts afresh. */
+  reset(): void {
+    this.trail.reset();
+    this.spectacle.reset();
+    this.particles.clear();
+    for (const pool of this.pools) pool.clear();
+    this.marker.visible = false;
+    this.seen = this.hot = this.gone = this.bouncedFar = this.called = this.shown = false;
+    this.holdAge = Infinity;
+  }
+
+  /** Advance every effect; returns what the camera should do this frame. */
+  update(dtSec: number): FeedbackFrame {
     this.time += dtSec;
-
-    const smash = this.time < this.smashUntil;
-    this.trail.update(
-      this.time,
-      smash ? "smash" : "drive",
-      smash ? TRAIL.smashIntensity : TRAIL.intensity,
-      smash ? TRAIL.smashHalfWidth : TRAIL.halfWidth,
-    );
-
-    this.arcs.update(dtSec, this.fadeArc);
+    this.holdAge += dtSec;
+    this.trail.update(this.time, this.look, this.hot || this.gone);
+    this.particles.update(dtSec);
+    this.spectacle.update(dtSec);
+    this.arcs.update(dtSec, this.sweepArc);
     this.labels.update(dtSec, this.fadeLabel);
     this.flashes.update(dtSec, this.burstFlash);
+    this.halos.update(dtSec, this.spreadHalo);
     this.puffs.update(dtSec, this.growPuff);
-    this.ripples.update(dtSec, this.spreadRipple);
+    this.scuffs.update(dtSec, this.fadeScuff);
+    this.walls.update(dtSec, this.shiverWall);
 
     this.shakeAge += dtSec;
-    this.out.shake = this.shakeAge < SHAKE.decayS ? SHAKE.amplitude * (1 - this.shakeAge / SHAKE.decayS) : 0;
+    const left = Math.max(0, 1 - this.shakeAge / SHAKE.decayS);
+    this.out.shake = this.reduced ? 0 : this.shakeSize * left * left;
     return this.out;
   }
 
@@ -532,31 +772,54 @@ export class Feedback {
   setQuality(_q: Quality): void {}
 
   // Pool callbacks, bound once so `update` allocates nothing.
-  private fadeArc = (i: number, t: number): void => {
-    const arc = this.arcs.items[i]!;
-    arc.material.opacity = 1 - t;
-    arc.scale.setScalar(1 + ARC.grow * t);
+  private sweepArc = (i: number, t: number): void => {
+    const u = this.arcs.items[i]!.material.uniforms;
+    const perfect = this.arcTiming[i] === "perfect";
+    const open = 1 - Math.pow(1 - Math.min(1, t * 5), 3);
+    // Perfect fills the whole scale from the middle and sends an echo out; the others mark their spot.
+    u.uSpan!.value = (perfect ? 58 : 13) * open;
+    u.uEcho!.value = 0.95 + 0.5 * (1 - Math.pow(1 - t, 3));
+    u.uEchoA!.value = perfect ? 0.8 * (1 - t) * (1 - t) * open : 0;
+    u.uOpacity!.value = this.arcOpacity[i]! * (1 - Math.pow(Math.max(0, t - 0.35) / 0.65, 2));
   };
 
   private fadeLabel = (i: number, t: number): void => {
-    this.labels.items[i]!.material.opacity = 1 - t * t;
+    const label = this.labels.items[i]!;
+    const { at, dx } = this.labelAt[i]!;
+    label.position.set(at.x + dx, MARK_Y.arc, at.z);
+    label.material.opacity = Math.min(1, t * 12) * (1 - Math.pow(Math.max(0, t - 0.45) / 0.55, 2));
   };
 
   private burstFlash = (i: number, t: number): void => {
-    const s = this.flashes.items[i]!;
-    s.scale.setScalar(FLASH.fromM + (this.flashTo[i]! - FLASH.fromM) * t);
-    s.material.opacity = 1 - t;
+    const u = this.flashes.items[i]!.material.uniforms;
+    u.uT!.value = t;
+    u.uSize!.value = this.flashTo[i]!;
+  };
+
+  private spreadHalo = (i: number, t: number): void => {
+    const u = this.halos.items[i]!.material.uniforms;
+    u.uT!.value = t;
+    u.uSize!.value = HALO.toM;
   };
 
   private growPuff = (i: number, t: number): void => {
     const s = this.puffs.items[i]!;
-    s.scale.setScalar(PUFF.fromM + (PUFF.toM - PUFF.fromM) * t);
-    s.material.opacity = PUFF.opacity * (1 - t);
+    const grow = 1 - (1 - t) * (1 - t);
+    const size = 0.12 + (this.puffTo[i]! - 0.12) * grow;
+    s.scale.set(size, size * 0.5, 1);
+    s.position.y = 0.05 + size * 0.2;
+    s.material.opacity = 0.42 * (1 - t) * (1 - t);
   };
 
-  private spreadRipple = (i: number, t: number): void => {
-    const r = this.ripples.items[i]!;
-    r.scale.setScalar(1 + (RIPPLE.growTo - 1) * t);
-    r.material.opacity = RIPPLE.opacity * (1 - t);
+  private fadeScuff = (i: number, t: number): void => {
+    const hold = SCUFF.holdS / (SCUFF.holdS + SCUFF.fadeS);
+    this.scuffs.items[i]!.material.opacity = 0.34 * (t < hold ? 1 : 1 - (t - hold) / (1 - hold));
+  };
+
+  private shiverWall = (i: number, t: number): void => {
+    this.walls.items[i]!.material.uniforms.uAge!.value = t * this.wallDur[i]!;
   };
 }
+
+/** Reused by `throwBurst`. */
+const SCRATCH: { -readonly [K in keyof Burst]: Burst[K] } & { vel: [number, number, number] } = { ...FUZZ, vel: [0, 0, 0] };

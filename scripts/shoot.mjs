@@ -1,5 +1,5 @@
 // Headless screenshot + render stats tool.
-// Usage: pnpm shoot [--out dir] [--wait ms] [--spectator] [--autoserve] [--width n --height n] [--url u] [--quality high|low|auto] [--query k=v&…]
+// Usage: pnpm shoot [--out dir] [--wait ms] [--spectator] [--autoserve] [--width n --height n] [--url u] [--quality high|medium|low|auto] [--query k=v&…]
 //                   [--no-join [--type text]]
 // Each page is clicked once before the wait, to unlock audio (browsers need a gesture);
 // stats.json then includes `audio`, the dev-only count of sounds played by type.
@@ -11,6 +11,9 @@
 // --no-join loads without ?join, so the join screen shows over the live arena (join.png), and
 // --type then types that text into the nickname field. The join screen's dev params:
 // joinView=loading|outdated holds that state, roomStatus=<playing>,<watching> fakes the room line.
+// --gpu renders on the real GPU (Metal) instead of SwiftShader: real frame rates, much faster.
+// --uncapped (with --gpu) lifts the vsync limit, so stats.json's fps is the real render headroom.
+// --frames n --every ms also saves a sequence (player-00.png…) after the wait, to judge motion.
 import { parseArgs } from "node:util";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -29,9 +32,13 @@ const { values: o } = parseArgs({
     query: { type: "string", default: "" },
     "no-join": { type: "boolean", default: false },
     type: { type: "string" },
+    gpu: { type: "boolean", default: false },
+    uncapped: { type: "boolean", default: false },
+    frames: { type: "string", default: "0" },
+    every: { type: "string", default: "150" },
   },
 });
-if (!["high", "low", "auto"].includes(o.quality)) throw new Error(`--quality must be high, low or auto, got ${o.quality}`);
+if (!["high", "medium", "low", "auto"].includes(o.quality)) throw new Error(`--quality must be high, medium, low or auto, got ${o.quality}`);
 const qualityParam = (o.quality === "auto" ? "" : `&quality=${o.quality}`) + (o.query ? `&${o.query}` : "");
 const wait = Number(o.wait);
 const width = Number(o.width);
@@ -71,6 +78,10 @@ async function shoot(browser, path, file, expectTags, { click = true, type } = {
   const stats = await page.evaluate(() => window.__padelScene.stats());
   const audio = await page.evaluate(() => (window.__padelAudioStats ? { ...window.__padelAudioStats } : undefined));
   await page.screenshot({ path: join(o.out, file) });
+  for (let i = 0; i < Number(o.frames); i++) {
+    await new Promise((r) => setTimeout(r, Number(o.every)));
+    await page.screenshot({ path: join(o.out, file.replace(".png", `-${String(i).padStart(2, "0")}.png`)) });
+  }
   return { ...stats, fps, ...(audio ? { audio } : {}) };
 }
 
@@ -80,7 +91,12 @@ try {
   browser = await puppeteer.launch({
     executablePath: chrome,
     headless: true,
-    args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--no-first-run"],
+    args: [
+      ...(o.gpu ? ["--use-angle=metal", "--enable-gpu"] : ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]),
+      ...(o.uncapped ? ["--disable-frame-rate-limit", "--disable-gpu-vsync"] : []),
+      "--ignore-gpu-blocklist",
+      "--no-first-run",
+    ],
     defaultViewport: { width, height, deviceScaleFactor: 1 },
   });
   const result = {};
@@ -91,7 +107,7 @@ try {
   } else {
     result.player = await shoot(browser, `?join=Shooter&bots=3${autoserve}`, "player.png", 4);
   }
-  if (o.spectator) result.spectator = await shoot(browser, "?join=Watcher", "spectator.png", 4);
+  if (o.spectator) result.spectator = await shoot(browser, "?join=Watcher&watch=1", "spectator.png", 4);
   const json = JSON.stringify(result, null, 2);
   await writeFile(join(o.out, "stats.json"), json + "\n");
   console.log(json);

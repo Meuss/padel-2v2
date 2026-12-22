@@ -1,11 +1,12 @@
 /**
  * The pro-tour score bug, bottom-left: a navy header strip over two navy team rows (colour bar,
  * team dot, name, optic ball on the serving team, games, points), and the score call in a
- * strip under it after each point.
+ * strip under it after each point. When the next point can decide something (match, golden or break
+ * point) the strip says so and stays through the rally.
  * bugModel is pure (unit tested); ScoreBug only draws a model.
  */
 import type { MatchMsg, Team } from "@padel/shared";
-import { scoreCall, teamLabel } from "./copy.js";
+import { scoreCall, stakeOf, teamLabel, type Stake } from "./copy.js";
 
 export interface BugRow {
   team: Team;
@@ -20,6 +21,8 @@ export interface BugModel {
   tiebreak: boolean;
   rows: [BugRow, BugRow] | null;
   call: string | null;
+  /** What hangs on the point being played; it takes the strip once the score call is over. */
+  stake: Stake | null;
   /** A rally is in play: the score call strip hides so the rally screen stays clean. */
   rally: boolean;
 }
@@ -42,7 +45,7 @@ function pointJustWon(m: MatchMsg, prev: MatchMsg | null): boolean {
 
 /** The score bug for a match state; `prev` is the state before it, to spot the point just won. */
 export function bugModel(m: MatchMsg | null, prev: MatchMsg | null): BugModel {
-  if (!m || m.phase === "warmup") return { header: CLUB, tiebreak: false, rows: null, call: null, rally: false };
+  if (!m || m.phase === "warmup") return { header: CLUB, tiebreak: false, rows: null, call: null, stake: null, rally: false };
   const over = m.phase === "over";
   const server = over ? null : teamOf(m.serverSlot);
   const row = (team: Team): BugRow => ({
@@ -63,6 +66,7 @@ export function bugModel(m: MatchMsg | null, prev: MatchMsg | null): BugModel {
     tiebreak: m.tiebreak && !over,
     rows: [row("A"), row("B")],
     call,
+    stake: stakeOf(m),
     rally: m.phase === "rally",
   };
 }
@@ -88,6 +92,7 @@ export class ScoreBug {
   private readonly callEl: HTMLDivElement;
   private readonly rows: Record<Team, RowEls>;
   private callTimer: number | undefined;
+  private stake: Stake | null = null;
 
   constructor(root: HTMLElement) {
     root.classList.add("scorebug");
@@ -127,22 +132,39 @@ export class ScoreBug {
       setCell(els.games, String(r.games));
       setCell(els.points, r.points);
     }
+    this.stake = model.stake;
     if (model.call !== null) this.showCall(model.call);
-    else if (model.rows === null || model.rally) this.hideCall();
+    else if (model.rows === null || model.rally || !this.calling) this.settle();
   }
 
+  /** A score call is up, until its timer runs out. */
+  private calling = false;
+
   private showCall(text: string): void {
+    this.calling = true;
+    this.strip(text, null);
+    window.clearTimeout(this.callTimer);
+    this.callTimer = window.setTimeout(() => this.settle(), CALL_MS);
+  }
+
+  /** The score call is over: the strip shows the point's stake, or goes. */
+  private settle(): void {
+    window.clearTimeout(this.callTimer);
+    this.calling = false;
+    const { stake } = this;
+    if (stake) this.strip(stake.team ? `${stake.text} · ${teamLabel(stake.team)}` : stake.text, stake);
+    else this.callEl.classList.remove("show");
+  }
+
+  private strip(text: string, stake: Stake | null): void {
+    const team = stake?.team ? teamLabel(stake.team).toLowerCase() : "";
+    this.callEl.classList.toggle("stake", stake !== null);
+    this.callEl.dataset.team = team;
+    if (this.callEl.textContent === text && this.callEl.classList.contains("show")) return;
     this.callEl.textContent = text;
     this.callEl.classList.remove("show");
     void this.callEl.offsetWidth; // restart the entrance for back-to-back calls
     this.callEl.classList.add("show");
-    window.clearTimeout(this.callTimer);
-    this.callTimer = window.setTimeout(() => this.hideCall(), CALL_MS);
-  }
-
-  private hideCall(): void {
-    window.clearTimeout(this.callTimer);
-    this.callEl.classList.remove("show");
   }
 }
 
